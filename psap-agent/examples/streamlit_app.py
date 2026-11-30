@@ -117,9 +117,11 @@ def _agent_stream_read_timeout_seconds(model_name: str | None) -> int:
 
 
 def _get_model_options(openai_model: str = "") -> dict[str, tuple[str, str | None]]:
-    """Build the UI model selector options, keeping Flash as the default."""
+    """Build the UI model selector options in display order."""
     model_options = {
-        "⚡ Gemini 3.8 Flash (default) ▾": ("gemini-3.8-flash", None),
+        "⚡ Gemini 4 Hydrogen (default) ▾": ("gemini-4-hydrogen", None),
+        "🧠 Gemini 4 Neon ▾": ("gemini-4-neon", None),
+        "⚡ Gemini 3.8 Flash ▾": ("gemini-3.8-flash", None),
         "🧠 Gemini 4 Argon ▾": ("gemini-4-argon", None),
         "🧠 Gemini 3.1 Pro ▾": ("gemini-3.1-pro-preview", None),
         "🟢 GPT-6 Luna (extra-high thinking) ▾": ("openai:gpt-6-luna", "xhigh"),
@@ -822,14 +824,14 @@ def main():
 
         if selected_model == "gemini-3.1-pro-preview":
             st.warning(
-                "**Gemini 3.8 Flash** is the default and recommended model for most use cases. "
+                "**Gemini 4 Hydrogen** is the default and recommended model for most use cases. "
                 "Use **Pro** only when you need deeper reasoning or higher quality output. "
                 "Pro has significantly higher latency and cost, please use it mindfully."
             )
         elif selected_model == "gemini-4-argon":
             st.info(
                 "**Gemini 4 Argon** is designed for complex reasoning and agentic tasks. "
-                "It can be slower and use more tokens than Flash."
+                "It can be slower and use more tokens than Hydrogen."
             )
         elif selected_model.startswith("claude-"):
             st.info(

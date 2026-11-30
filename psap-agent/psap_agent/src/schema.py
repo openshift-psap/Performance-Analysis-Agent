@@ -54,6 +54,8 @@ class StreamRequest(UserInput):
         description="Optional model override. Supports Gemini, OpenAI, and Claude (via Vertex AI) models. When not provided, the server default is used.",
         default=None,
         examples=[
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
             "gemini-3.8-flash",
             "gemini-4-argon",
             "openai:<model-id>",
