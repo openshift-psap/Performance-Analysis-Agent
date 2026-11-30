@@ -5,8 +5,8 @@ from types import ModuleType
 
 import pytest
 
-from psap_agent.src.core.exceptions.exceptions import AppException
 from psap_agent.src.core import model_factory
+from psap_agent.src.core.exceptions.exceptions import AppException
 
 
 def test_get_model_provider_preserves_existing_model_names():
@@ -15,8 +15,9 @@ def test_get_model_provider_preserves_existing_model_names():
     assert model_factory.get_model_provider("claude-sonnet-4-6") == "claude"
 
 
-def test_gemini_4_argon_does_not_use_explicit_cached_content():
-    assert not model_factory.supports_explicit_gemini_cache("gemini-4-argon")
+def test_gemini_4_uses_implicit_caching():
+    for model in ("gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon"):
+        assert not model_factory.supports_explicit_gemini_cache(model)
     assert model_factory.supports_explicit_gemini_cache("gemini-3.8-flash")
 
 
@@ -96,7 +97,15 @@ def test_openai_model_requires_a_model_id(monkeypatch):
         model_factory.create_chat_model("openai:")
 
 
-def test_gemini_4_argon_omits_temperature_and_raises_output_budget(monkeypatch):
+@pytest.mark.parametrize(
+    ("model_id", "expected_output_tokens"),
+    [
+        ("gemini-4-argon", 32768),
+        ("gemini-4-hydrogen", 16384),
+        ("gemini-4-neon", 16384),
+    ],
+)
+def test_gemini_4_omits_temperature(monkeypatch, model_id, expected_output_tokens):
     class FakeChatGoogleGenerativeAI:
         def __init__(self, **kwargs):
             self.kwargs = kwargs
@@ -106,12 +115,12 @@ def test_gemini_4_argon_omits_temperature_and_raises_output_budget(monkeypatch):
     monkeypatch.setitem(sys.modules, "langchain_google_genai", fake_module)
 
     model = model_factory.create_chat_model(
-        "gemini-4-argon", temperature=0.0, max_output_tokens=16384
+        model_id, temperature=0.0, max_output_tokens=16384
     )
 
     assert model.kwargs == {
-        "model": "gemini-4-argon",
-        "max_output_tokens": 32768,
+        "model": model_id,
+        "max_output_tokens": expected_output_tokens,
     }
 
 

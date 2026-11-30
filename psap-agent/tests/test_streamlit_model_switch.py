@@ -19,10 +19,12 @@ def test_provider_for_model_recognizes_openai_gemini_and_claude():
     assert streamlit_app._provider_for_model("claude-opus-4-6") == "claude"
 
 
-def test_gemini_selector_keeps_flash_default_and_offers_argon():
+def test_gemini_selector_defaults_to_hydrogen_and_keeps_existing_models():
     options = streamlit_app._get_model_options()
 
-    assert next(iter(options.values())) == ("gemini-3.8-flash", None)
+    assert next(iter(options.values())) == ("gemini-4-hydrogen", None)
+    assert options["🧠 Gemini 4 Neon ▾"] == ("gemini-4-neon", None)
+    assert options["⚡ Gemini 3.8 Flash ▾"] == ("gemini-3.8-flash", None)
     assert options["🧠 Gemini 4 Argon ▾"] == ("gemini-4-argon", None)
 
 
