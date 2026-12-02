@@ -59,6 +59,7 @@ _VLLM_METRIC_UNITS = {
 }
 _DEFAULT_VLLM_METRICS = tuple(_VLLM_METRIC_UNITS)
 _VLLM_METRIC_UNITS.update({
+    "vllm_inter_token_latency_avg": "seconds",
     "vllm_queue_time_avg": "seconds",
     "vllm_prefill_time_avg": "seconds",
     "vllm_decode_time_avg": "seconds",
@@ -67,6 +68,7 @@ _VLLM_METRIC_UNITS.update({
 _VLLM_LATENCY_HISTOGRAMS = {
     "vllm_ttft_avg": "time_to_first_token_seconds",
     "vllm_tpot_avg": "request_time_per_output_token_seconds",
+    "vllm_inter_token_latency_avg": "inter_token_latency_seconds",
     "vllm_e2e_latency_avg": "e2e_request_latency_seconds",
     "vllm_queue_time_avg": "request_queue_time_seconds",
     "vllm_prefill_time_avg": "request_prefill_time_seconds",
@@ -77,6 +79,17 @@ _DEFAULT_GPU_METRICS = (
     "gpu_temperature", "gpu_power_usage",
 )
 _SAMPLING_STEP_SECONDS = 60
+_GPU_METRIC_UNITS = {
+    "gpu_utilization": "%",
+    "gpu_temperature": "°C",
+    "gpu_power_usage": "W",
+    "gpu_sm_clock": "MHz",
+    "gpu_mem_clock": "MHz",
+    "gpu_memory_temperature": "°C",
+    "gpu_energy_consumed": "µJ (cumulative counter)",
+    "gpu_memory_controller_activity": "%",
+}
+_GPU_MEMORY_UNITS = {"nvidia": "MiB", "amd": "MB"}
 
 
 def _resolve_run_window(
@@ -124,8 +137,10 @@ def _resolve_run_window(
     return rows, selected_profile, start, end
 
 
-def _deduplicate_prometheus_replicas(series: list[dict]) -> list[dict]:
-    """Keep one sample per timestamp and logical series, filling replica gaps."""
+def _deduplicate_prometheus_replicas(
+    series: list[dict], *, fill_gaps: bool = True,
+) -> list[dict]:
+    """Keep one logical series, optionally filling gaps from other replicas."""
     groups = {}
     for item in series:
         labels = item.get("metric", {})
@@ -143,6 +158,8 @@ def _deduplicate_prometheus_replicas(series: list[dict]) -> list[dict]:
         # Choose the most complete replica. Break ties by replica label so
         # overlapping data is independent of Grafana response order.
         replicas.sort(key=lambda entry: (-len(entry[1]), entry[0]))
+        if not fill_gaps:
+            replicas = replicas[:1]
         merged = {}
         for _, samples in replicas:
             for timestamp, value in samples.items():
@@ -151,19 +168,32 @@ def _deduplicate_prometheus_replicas(series: list[dict]) -> list[dict]:
     return result
 
 
-def _sample_coverage(points: list[dict], start: int, end: int) -> dict:
+def _sample_coverage(
+    series: list[dict], start: int, end: int, *, missing_series: int = 0,
+) -> dict:
     """Check the sampling grid separately for each logical series."""
     expected = range(start, end + 1, _SAMPLING_STEP_SECONDS)
-    observed = {}
-    for point in points:
-        labels = tuple(sorted(point["labels"].items()))
-        observed.setdefault(labels, set()).add(point["timestamp"])
-    missing = [sum(timestamp not in times for timestamp in expected) for times in observed.values()]
+    observed = [{timestamp for timestamp, _ in item["values"]} for item in series]
+    missing = sum(len(expected) - sum(t in times for t in expected) for times in observed)
     return {
-        "series_count": len(observed),
+        "series_count": len(observed) + missing_series,
         "expected_points_per_series": len(expected),
-        "missing_points": sum(missing),
+        "missing_points": missing + missing_series * len(expected),
     }
+
+
+def _gpu_identity(labels: dict) -> str | int | None:
+    """Use hardware identity or a node-scoped index across metric responses."""
+    uuid = labels.get("UUID") or labels.get("gpu_uuid")
+    if uuid:
+        return uuid
+    index = labels.get("gpu") or labels.get("GPU") or labels.get("gpu_id") or labels.get("gpu_index")
+    if index is None:
+        return None
+    host = labels.get("Hostname") or labels.get("hostname") or labels.get("node") or labels.get("instance")
+    if host:
+        return f"{host}/{index}"
+    return int(index) if str(index).isdigit() else index
 
 
 def _histogram_average(histogram: str, selector: str, lookback: int) -> str:
@@ -233,7 +263,8 @@ async def query_grafana_metrics(
             - "vllm_requests_running": Number of requests currently running
             - "vllm_requests_waiting": Number of requests waiting
             - "vllm_ttft_avg": Average Time to First Token (seconds)
-            - "vllm_tpot_avg": Average Time Per Output Token (seconds)
+            - "vllm_tpot_avg": Average per-request time per output token (seconds)
+            - "vllm_inter_token_latency_avg": Average latency between output tokens (seconds)
             - "vllm_e2e_latency_avg": Average End-to-End Latency (seconds)
             - "vllm_queue_time_avg": Average time requests spend waiting (seconds)
             - "vllm_prefill_time_avg": Average request prefill time (seconds)
@@ -242,8 +273,8 @@ async def query_grafana_metrics(
             
             **GPU Metrics (works for both NVIDIA and AMD):**
             - "gpu_utilization": GPU utilization percentage (0-100%)
-            - "gpu_memory_used": GPU memory used (bytes)
-            - "gpu_memory_free": GPU memory free (bytes)
+            - "gpu_memory_used": GPU memory used (see returned vendor unit)
+            - "gpu_memory_free": GPU memory free (see returned vendor unit)
             - "gpu_temperature": GPU temperature (Celsius)
             - "gpu_power_usage": Power consumption (watts)
             - "gpu_sm_clock": SM/GFX clock speed (MHz)
@@ -251,7 +282,7 @@ async def query_grafana_metrics(
             
             **AMD MI300X Additional Metrics:**
             - "gpu_memory_temperature": GPU memory temperature (Celsius)
-            - "gpu_energy_consumed": Total energy consumption (Joules)
+            - "gpu_energy_consumed": Total energy consumption (microjoules)
             - "gpu_memory_controller_activity": Memory controller activity (%)
             
             - "all": Default metrics for the selected category
@@ -266,7 +297,7 @@ async def query_grafana_metrics(
         - cluster: Cluster name where the run executed
         - time_range: {"start": start_time, "end": end_time}
         - metrics: Dictionary of metric name -> data points (includes all GPUs)
-        - summary: Aggregated statistics (min, max, avg, p50, p95, p99) for each metric
+        - metrics[metric]["summary"]: Aggregate statistics for a returned metric
         - message: Status message
     """
     metric_type = (metric_type or "both").strip().lower()
@@ -400,9 +431,10 @@ async def query_grafana_metrics(
         key: _histogram_average(histogram, deployment_selector, latency_lookback)
         for key, histogram in _VLLM_LATENCY_HISTOGRAMS.items()
     }
-    # Prefer the per-request histogram. Keep support for old exporters.
-    legacy_tpot = _histogram_average("time_per_output_token_seconds", deployment_selector, latency_lookback)
-    latency_queries["vllm_tpot_avg"] = f'({latency_queries["vllm_tpot_avg"]}) or ({legacy_tpot})'
+    # Older exporters use a different name for the same per-token observations.
+    legacy_itl = _histogram_average("time_per_output_token_seconds", deployment_selector, latency_lookback)
+    itl = latency_queries["vllm_inter_token_latency_avg"]
+    latency_queries["vllm_inter_token_latency_avg"] = f"({itl}) or ({legacy_itl})"
     metric_queries = {
         # vLLM metrics
         "vllm_request_rate": f'rate(vllm:request_success_total{{deployment_uuid="{deployment_uuid}"}}[5m])',
@@ -461,23 +493,11 @@ async def query_grafana_metrics(
                     if data.get("status") == "success" and data.get("data", {}).get("result"):
                         # Analyze GPU activity from utilization metric
                         gpu_activity = {}
-                        for idx, series in enumerate(_deduplicate_prometheus_replicas(data["data"]["result"])):
-                            labels = series.get("metric", {})
-                            values = series.get("values", [])
-                            gpu_id = labels.get("gpu") or labels.get("GPU") or labels.get("gpu_id") or labels.get("gpu_index")
-
-                            if gpu_id is not None:
-                                try:
-                                    gpu_id_key = int(gpu_id)
-                                except (ValueError, TypeError):
-                                    gpu_id_key = idx
-                            else:
-                                # DCGM often uses UUID instead of a numeric gpu label.
-                                # Fall back to series index so each GPU gets a unique key.
-                                gpu_id_key = idx
-
-                            activity_score = sum(1 for _, value in values if float(value) > 0)
-                            gpu_activity[gpu_id_key] = activity_score
+                        for series in _deduplicate_prometheus_replicas(data["data"]["result"]):
+                            gpu_id = _gpu_identity(series["metric"])
+                            if gpu_id is not None and series["values"]:
+                                activity_score = sum(value > 0 for _, value in series["values"])
+                                gpu_activity[gpu_id] = max(gpu_activity.get(gpu_id, 0), activity_score)
 
                         # Sort by activity and take top TP GPUs
                         if gpu_activity:
@@ -532,79 +552,58 @@ async def query_grafana_metrics(
                     data = response.json()
                     
                     if data.get("status") == "success" and data.get("data", {}).get("result"):
-                        # Process Prometheus response
-                        is_dcgm_metric = metric_name.startswith("gpu_")
-                        
-                        # STEP 1: Collect all GPU data and analyze activity
-                        gpu_data = {}  # gpu_id -> list of data points
-
-                        logical_series = _deduplicate_prometheus_replicas(data["data"]["result"])
-                        for idx, series in enumerate(logical_series):
-                            labels = series.get("metric", {})
-                            values = series.get("values", [])
-
-                            # Extract GPU ID - label varies by vendor
-                            gpu_id = labels.get("gpu") or labels.get("GPU") or labels.get("gpu_id") or labels.get("gpu_index")
-
-                            if is_dcgm_metric:
-                                if gpu_id is not None:
-                                    try:
-                                        gpu_id_key = int(gpu_id)
-                                    except (ValueError, TypeError):
-                                        gpu_id_key = idx
-                                else:
-                                    # DCGM often uses UUID instead of a numeric
-                                    # gpu label; fall back to series index.
-                                    gpu_id_key = idx
-
-                            else:
-                                gpu_id_key = "all"
-                            points = gpu_data.setdefault(gpu_id_key, [])
-                            for timestamp, value in values:
-                                points.append({
-                                    "timestamp": timestamp,
-                                    "value": value,
-                                    "labels": labels,
-                                })
-                        
-                        # STEP 2: Use pre-identified active GPUs or fallback to activity-based detection
+                        is_gpu_metric = metric_name.startswith("gpu_")
+                        is_preemption_counter = metric_name == "vllm_preemptions"
+                        logical_series = _deduplicate_prometheus_replicas(
+                            data["data"]["result"], fill_gaps=not is_preemption_counter,
+                        )
                         active_gpus = []
-                        metric_data = []
-                        
-                        if is_dcgm_metric and gpu_data and tp_value is not None:
-                            # Use pre-identified active GPUs if available (from GPU utilization query)
-                            if identified_active_gpus is not None:
-                                active_gpus = identified_active_gpus
-                            else:
-                                # Fallback: Calculate activity score for each GPU (sum of non-zero values)
-                                gpu_activity = {}
-                                for gpu_id, points in gpu_data.items():
-                                    if gpu_id != "all":
-                                        activity_score = sum(1 for p in points if p["value"] > 0)
-                                        data_point_count = len(points)
-                                        gpu_activity[gpu_id] = (activity_score, data_point_count)
-                                
-                                # Sort GPUs by activity (non-zero values) and data point count
-                                sorted_gpus = sorted(gpu_activity.items(), 
-                                                   key=lambda x: (x[1][0], x[1][1]), 
-                                                   reverse=True)
-                                
-                                # Take top TP GPUs with most activity
-                                active_gpus = [gpu_id for gpu_id, _ in sorted_gpus[:tp_value]]
-                            
-                            # Collect data only from active GPUs (filter to only those in gpu_data)
-                            available_active_gpus = [gpu_id for gpu_id in active_gpus if gpu_id in gpu_data]
-                            
-                            active_gpus = available_active_gpus
-                            metric_data = [point for gpu_id in active_gpus for point in gpu_data[gpu_id]]
-                        else:
-                            metric_data = [point for points in gpu_data.values() for point in points]
+                        missing_gpus = []
+                        absent_series = 0
+                        unidentified_gpus = 0
+                        if is_gpu_metric and tp_value:
+                            series_by_gpu = {}
+                            for item in logical_series:
+                                gpu_id = _gpu_identity(item["metric"])
+                                series_by_gpu.setdefault(gpu_id, []).append(item)
 
+                            expected_gpus = identified_active_gpus
+                            if expected_gpus is None:
+                                # Without utilization, retain the activity-based
+                                # fallback for identified GPUs in this metric.
+                                candidates = [gpu_id for gpu_id in series_by_gpu if gpu_id is not None]
+                                expected_gpus = sorted(
+                                    candidates,
+                                    key=lambda gpu_id: sum(
+                                        value > 0
+                                        for item in series_by_gpu[gpu_id]
+                                        for _, value in item["values"]
+                                    ),
+                                    reverse=True,
+                                )[:tp_value]
+                            unidentified_gpus = max(0, tp_value - len(expected_gpus))
+                            absent_series = sum(gpu_id not in series_by_gpu for gpu_id in expected_gpus)
+                            for gpu_id in expected_gpus:
+                                if any(item["values"] for item in series_by_gpu.get(gpu_id, ())):
+                                    active_gpus.append(gpu_id)
+                                else:
+                                    missing_gpus.append(gpu_id)
+                            if expected_gpus:
+                                logical_series = [
+                                    item for gpu_id in expected_gpus
+                                    for item in series_by_gpu.get(gpu_id, ())
+                                ]
+
+                        metric_data = [
+                            {"timestamp": timestamp, "value": value, "labels": item["metric"]}
+                            for item in logical_series
+                            for timestamp, value in item["values"]
+                        ]
                         # Calculate summary statistics
                         if not metric_data:
                             errors.append(f"{metric_name}: No usable data points found")
                             continue
-                        if metric_name == "vllm_preemptions":
+                        if is_preemption_counter:
                             increase = _counter_increase(logical_series)
                             if increase is None:
                                 errors.append(f"{metric_name}: At least two counter samples per series are required")
@@ -627,8 +626,8 @@ async def query_grafana_metrics(
                             }
                             
                             # Add GPU filtering note for DCGM metrics
-                            if is_dcgm_metric and active_gpus:
-                                gpu_list = sorted(active_gpus)
+                            if is_gpu_metric and active_gpus:
+                                gpu_list = sorted(active_gpus, key=str)
                                 summary["active_gpus"] = gpu_list
                                 # Indicate if GPUs were identified from utilization or from this metric
                                 source = "identified from GPU utilization" if identified_active_gpus is not None else "filtered by activity"
@@ -637,20 +636,42 @@ async def query_grafana_metrics(
                         metric_end = max(point["timestamp"] for point in metric_data)
                         actual_start_time = metric_start if actual_start_time is None else min(actual_start_time, metric_start)
                         actual_end_time = metric_end if actual_end_time is None else max(actual_end_time, metric_end)
+                        coverage = _sample_coverage(
+                            logical_series, query_start, end_unix,
+                            missing_series=absent_series + unidentified_gpus,
+                        )
+                        if is_gpu_metric and tp_value:
+                            coverage["missing_gpus"] = sorted(missing_gpus, key=str)
+                            coverage["unidentified_gpus"] = unidentified_gpus
                         results[metric_name] = {
                             "summary": summary,
                             "total_points": len(metric_data),
-                            "coverage": _sample_coverage(metric_data, query_start, end_unix),
+                            "coverage": coverage,
                             "sample_points": [
                                 {**point, "timestamp": datetime.fromtimestamp(point["timestamp"]).isoformat()}
                                 for point in metric_data[:5]
                             ],
                         }
-                        if metric_name in _VLLM_METRIC_UNITS:
-                            results[metric_name]["unit"] = _VLLM_METRIC_UNITS[metric_name]
+                        unit = _VLLM_METRIC_UNITS.get(metric_name) or _GPU_METRIC_UNITS.get(metric_name)
+                        if metric_name in {"gpu_memory_used", "gpu_memory_free"}:
+                            unit = _GPU_MEMORY_UNITS[accelerator_vendor]
+                        if unit is not None:
+                            results[metric_name]["unit"] = unit
                         if is_latency:
-                            results[metric_name]["summary_basis"] = f"Sampled {latency_lookback}-second rolling request averages within the selected window."
-                        elif metric_name == "vllm_preemptions":
+                            observation = (
+                                "inter-token latency" if metric_name == "vllm_inter_token_latency_avg"
+                                else "per-request latency"
+                            )
+                            results[metric_name]["summary_basis"] = (
+                                f"Sampled {latency_lookback}-second rolling averages of {observation} "
+                                "within the selected window."
+                            )
+                        elif metric_name == "vllm_request_rate":
+                            results[metric_name]["summary_basis"] = (
+                                "Rolling five-minute request rate. Early samples can include activity "
+                                "before the selected window."
+                            )
+                        elif is_preemption_counter:
                             results[metric_name]["summary_basis"] = "Observed counter increase from first to last sample per series, accounting for visible resets."
                     else:
                         errors.append(f"{metric_name}: No data found")
@@ -674,9 +695,10 @@ async def query_grafana_metrics(
                 "start_iso": datetime.fromtimestamp(int(start_time)).isoformat(),
                 "end_iso": datetime.fromtimestamp(int(end_time)).isoformat(),
             },
+            "errors": errors,
             "note": cluster_note,
         }
-    
+
     # Count vLLM vs GPU metrics
     vllm_count = sum(1 for k in results.keys() if k.startswith("vllm_"))
     gpu_count = sum(1 for k in results.keys() if k.startswith("gpu_"))

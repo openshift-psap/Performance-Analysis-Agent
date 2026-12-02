@@ -11,6 +11,23 @@ from .performance_data_loader import load_rhaiis_data
 from .profile_utils import parse_profile
 
 
+def _run_info(data: dict, uuid: str) -> dict:
+    return {
+        "uuid": uuid,
+        "model": data.get("model"),
+        "version": data.get("version"),
+        "profile": data.get("profile"),
+        "cluster": data.get("cluster"),
+        "time_range": data.get("time_range_expected"),
+        "time_range_actual": data.get("time_range_actual"),
+        "data_completeness": data.get("data_completeness"),
+        "metrics_available": sorted(data.get("metrics", {})),
+        "errors": data.get("errors") or (
+            [data["message"]] if data.get("status") != "success" and data.get("message") else None
+        ),
+    }
+
+
 async def compare_grafana_metrics(
     run1_uuid: Optional[str] = None,
     run2_uuid: Optional[str] = None,
@@ -133,17 +150,23 @@ async def compare_grafana_metrics(
                 deployment_uuid=run2_uuid, metrics=metrics, metric_type=metric_type, profile=run2_profile,
             ),
         )
+        run_info = {
+            "run1_info": _run_info(run1_data, run1_uuid),
+            "run2_info": _run_info(run2_data, run2_uuid),
+        }
         
         if run1_data.get('status') != 'success':
             return {
                 "status": "error",
-                "message": f"Failed to fetch metrics for Run 1: {run1_data.get('message')}"
+                "message": f"Failed to fetch metrics for Run 1: {run1_data.get('message')}",
+                **run_info,
             }
         
         if run2_data.get('status') != 'success':
             return {
                 "status": "error",
-                "message": f"Failed to fetch metrics for Run 2: {run2_data.get('message')}"
+                "message": f"Failed to fetch metrics for Run 2: {run2_data.get('message')}",
+                **run_info,
             }
         
         # Compare metrics
@@ -159,7 +182,8 @@ async def compare_grafana_metrics(
         if not common_metrics:
             return {
                 "status": "error",
-                "message": "No common metrics found between the two runs."
+                "message": "No common metrics found between the two runs.",
+                **run_info,
             }
         
         for metric_name in sorted(common_metrics):
@@ -175,14 +199,21 @@ async def compare_grafana_metrics(
                 "coverage": {"run1": run1_metric.get("coverage"), "run2": run2_metric.get("coverage")},
                 "differences": {}
             }
-            if "unit" in run1_metric:
-                metric_comparison["unit"] = run1_metric["unit"]
+            unit1, unit2 = run1_metric.get("unit"), run2_metric.get("unit")
+            if unit1 != unit2:
+                metric_comparison["units"] = {"run1": unit1, "run2": unit2}
+                metric_comparison["note"] = "Differences unavailable because the units differ."
+            elif unit1 is not None:
+                metric_comparison["unit"] = unit1
             if "summary_basis" in run1_metric or "summary_basis" in run2_metric:
                 metric_comparison["summary_basis"] = {
                     "run1": run1_metric.get("summary_basis"),
                     "run2": run2_metric.get("summary_basis"),
                 }
-            precision = 6 if run1_metric.get("unit") == "seconds" else 2
+            if unit1 != unit2:
+                comparison[metric_name] = metric_comparison
+                continue
+            precision = 6 if unit1 == "seconds" else 2
             
             # Calculate differences for numerical values
             for stat_key in ['avg', 'min', 'max', 'p50', 'p95', 'p99', 'total_increase']:
@@ -221,28 +252,7 @@ async def compare_grafana_metrics(
         
         return {
             "status": "success",
-            "run1_info": {
-                "uuid": run1_uuid,
-                "model": run1_data.get('model'),
-                "version": run1_data.get('version'),
-                "profile": run1_data.get('profile'),
-                "cluster": run1_data.get('cluster'),
-                "time_range": run1_data.get('time_range_expected'),
-                "time_range_actual": run1_data.get('time_range_actual'),
-                "data_completeness": run1_data.get('data_completeness'),
-                "errors": run1_data.get('errors'),
-            },
-            "run2_info": {
-                "uuid": run2_uuid,
-                "model": run2_data.get('model'),
-                "version": run2_data.get('version'),
-                "profile": run2_data.get('profile'),
-                "cluster": run2_data.get('cluster'),
-                "time_range": run2_data.get('time_range_expected'),
-                "time_range_actual": run2_data.get('time_range_actual'),
-                "data_completeness": run2_data.get('data_completeness'),
-                "errors": run2_data.get('errors'),
-            },
+            **run_info,
             "comparison": comparison,
             "summary": summary,
             "message": f"Successfully compared {len(comparison)} {metric_type if metric_type else 'all'} metrics between the two runs.",

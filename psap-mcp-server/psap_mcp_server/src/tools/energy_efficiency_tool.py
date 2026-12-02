@@ -6,11 +6,16 @@ power values when Grafana data is unavailable.
 """
 
 import asyncio
+from math import isfinite
 from typing import Any, Dict, Optional
 
 import pandas as pd
 
-from psap_mcp_server.src.tools.benchmark_row_selection import select_latest_run_rows
+from psap_mcp_server.src.tools.benchmark_row_selection import (
+    benchmark_run_ids,
+    run_configuration_columns,
+    select_latest_run_rows,
+)
 from psap_mcp_server.src.tools.grafana_metrics_tool import query_grafana_metrics
 from psap_mcp_server.src.tools.performance_data_loader import load_rhaiis_data
 from psap_mcp_server.src.tools.profile_utils import parse_profile
@@ -72,9 +77,11 @@ async def _get_gpu_power_from_grafana(
             return None
 
         power_data = result.get("metrics", {}).get("gpu_power_usage", {})
+        if power_data.get("coverage", {}).get("missing_points") != 0:
+            return None
         summary = power_data.get("summary", {})
         avg_power = summary.get("avg")
-        if avg_power is not None and avg_power > 0:
+        if avg_power is not None and isfinite(avg_power) and avg_power > 0:
             return float(avg_power)
     except Exception as e:
         logger.debug(f"Grafana power query failed for {deployment_uuid}: {e}")
@@ -184,80 +191,83 @@ async def calculate_energy_efficiency(
             concurrency_col = None
 
         energy_results = []
-        columns = ["model", "accelerator", "TP", "version", "prompt toks", "output toks", "uuid"]
-        group_columns = [column for column in columns if column in filtered_df.columns]
         valid_configs = filtered_df.dropna(subset=["model", "accelerator", "TP"])
-        groups = [group for _, group in valid_configs.groupby(group_columns, dropna=False)]
-        grafana_slots = asyncio.Semaphore(4)
-        power_tasks = {}
-
-        async def group_power(row, workload: Optional[str]) -> tuple[Optional[float], Optional[str]]:
-            uuid_value = row.get("uuid")
-            if pd.isna(uuid_value) or not str(uuid_value).strip():
-                return None, None
-            uuid = str(uuid_value)
-            key = (uuid, workload)
-            if key not in power_tasks:
-                async def query():
-                    async with grafana_slots:
-                        return await _get_gpu_power_from_grafana(uuid, workload)
-                power_tasks[key] = asyncio.create_task(query())
-            power = await power_tasks[key]
-            return power, uuid if power is not None else None
+        valid_configs = valid_configs.assign(_energy_run_id=benchmark_run_ids(valid_configs))
+        columns = [*run_configuration_columns(valid_configs), "_energy_run_id"]
+        groups = valid_configs.groupby(columns, dropna=False)
 
         def workload_profile(row) -> Optional[str]:
             prompt, output = row.get("prompt toks"), row.get("output toks")
             return f"{int(prompt)}/{int(output)}" if pd.notna(prompt) and pd.notna(output) else None
 
-        configurations = [
-            (group, group.iloc[0], workload_profile(group.iloc[0])) for group in groups
-        ]
+        configurations = []
+        power_keys = {}
+        for _, group in groups:
+            if concurrency_col:
+                duplicate = group[concurrency_col].notna() & group.duplicated(concurrency_col, keep="last")
+                group = group.loc[~duplicate]
+            profile_key = workload_profile(group.iloc[0])
+            uuids = group.get("uuid", pd.Series(None, index=group.index))
+            keys = [
+                (str(uuid).strip(), profile_key) if pd.notna(uuid) and str(uuid).strip() else None
+                for uuid in uuids
+            ]
+            configurations.append((group, profile_key, keys))
+            power_keys.update(dict.fromkeys(key for key in keys if key is not None))
 
-        power_results = await asyncio.gather(
-            *(group_power(row, workload) for _, row, workload in configurations)
-        )
+        grafana_slots = asyncio.Semaphore(4)
 
-        for (group, row, grp_profile), (power_watts, uuid_used) in zip(
-            configurations, power_results
-        ):
+        async def fetch_power(uuid: str, workload: Optional[str]) -> Optional[float]:
+            async with grafana_slots:
+                return await _get_gpu_power_from_grafana(uuid, workload)
+
+        measured_watts = dict(zip(
+            power_keys,
+            await asyncio.gather(*(fetch_power(*key) for key in power_keys)),
+        ))
+
+        for group, grp_profile, keys in configurations:
+            row = group.iloc[0]
             grp_model, grp_acc = row["model"], row["accelerator"]
             gpu_count = int(row["TP"])
             grp_version = str(row["version"]) if pd.notna(row.get("version")) else ""
 
-            # Count concurrency levels and compute runtime
-            if concurrency_col:
-                num_concurrencies = group[concurrency_col].nunique()
-            else:
-                num_concurrencies = len(group)
+            num_concurrencies = len(group)
             seconds_per_concurrency = _concurrency_duration_seconds(grp_version)
             runtime_seconds = num_concurrencies * seconds_per_concurrency
             runtime_minutes = runtime_seconds / 60
             runtime_hours = runtime_seconds / 3600
 
-            power_source = "grafana" if power_watts is not None else "fallback_estimate"
+            estimate_kw = next(
+                (power for name, power in FALLBACK_GPU_POWER_KW.items() if name in str(grp_acc)),
+                DEFAULT_FALLBACK_POWER_KW,
+            )
+            interval_power = [measured_watts.get(key) for key in keys]
+            measured_intervals = sum(power is not None for power in interval_power)
+            if measured_intervals == num_concurrencies:
+                power_source = "grafana"
+            elif measured_intervals:
+                power_source = "mixed"
+            else:
+                power_source = "fallback_estimate"
+            measured_uuids = sorted({
+                key[0] for key, power in zip(keys, interval_power)
+                if key is not None and power is not None
+            })
 
-            if power_watts is None:
-                # Fallback to estimated values
-                fallback_key = None
-                for key in FALLBACK_GPU_POWER_KW:
-                    if key in str(grp_acc):
-                        fallback_key = key
-                        break
-                power_watts = FALLBACK_GPU_POWER_KW.get(fallback_key, DEFAULT_FALLBACK_POWER_KW) * 1000  # convert kW to W
-
-            gpu_power_kw = power_watts / 1000.0
+            sum_gpu_kw = sum(power / 1000 if power is not None else estimate_kw for power in interval_power)
+            gpu_power_kw = sum_gpu_kw / num_concurrencies
             total_power_kw = gpu_power_kw * gpu_count
-            total_energy_kwh = total_power_kw * runtime_hours  # replicas=1 for RHAIIS
+            total_energy_kwh = sum_gpu_kw * gpu_count * seconds_per_concurrency / 3600
 
-            # Throughput and token efficiency
             avg_throughput = 0.0
             total_tokens = 0.0
             energy_per_1m_tokens = None
-
             if "output_tok/sec" in group.columns:
-                avg_throughput = group["output_tok/sec"].mean()
-                if pd.notna(avg_throughput) and avg_throughput > 0:
-                    total_tokens = avg_throughput * runtime_seconds
+                throughput = pd.to_numeric(group["output_tok/sec"], errors="coerce")
+                if throughput.notna().all() and throughput.map(isfinite).all():
+                    avg_throughput = float(throughput.mean())
+                    total_tokens = float(throughput.sum()) * seconds_per_concurrency
                     if total_tokens > 0:
                         energy_per_1m_tokens = (total_energy_kwh * 1e9) / total_tokens
 
@@ -281,7 +291,8 @@ async def calculate_energy_efficiency(
                 "total_tokens_generated": int(total_tokens) if total_tokens > 0 else None,
                 "energy_per_1m_tokens_wh": round(float(energy_per_1m_tokens), 2) if energy_per_1m_tokens else None,
                 "power_data_source": power_source,
-                "deployment_uuid_used": uuid_used,
+                "deployment_uuid_used": measured_uuids[0] if len(measured_uuids) == 1 else None,
+                "deployment_uuids_used": measured_uuids,
             })
 
         if not energy_results:
@@ -306,13 +317,17 @@ async def calculate_energy_efficiency(
         all_energy_values = [r["total_energy_kwh"] for r in energy_results]
         grafana_count = sum(1 for r in energy_results if r["power_data_source"] == "grafana")
 
+        mixed_count = sum(1 for r in energy_results if r["power_data_source"] == "mixed")
+        estimated_count = len(energy_results) - grafana_count - mixed_count
+
         statistics = {
             "total_configurations": len(energy_results),
             "results_shown": len(top_results),
             "offset": offset,
             "next_offset": offset + len(top_results) if offset + len(top_results) < len(sorted_results) else None,
             "grafana_measured_count": grafana_count,
-            "fallback_estimated_count": len(energy_results) - grafana_count,
+            "fallback_estimated_count": estimated_count,
+            "mixed_power_count": mixed_count,
             "lowest_energy_per_1m_tokens_wh": min(all_efficiency_values) if all_efficiency_values else None,
             "highest_energy_per_1m_tokens_wh": max(all_efficiency_values) if all_efficiency_values else None,
             "avg_energy_per_1m_tokens_wh": round(sum(all_efficiency_values) / len(all_efficiency_values), 2) if all_efficiency_values else None,
@@ -322,7 +337,7 @@ async def calculate_energy_efficiency(
 
         logger.info(
             f"Calculated energy efficiency for {len(energy_results)} configurations "
-            f"({grafana_count} from Grafana, {len(energy_results) - grafana_count} estimated)"
+            f"({grafana_count} from Grafana, {estimated_count} estimated, {mixed_count} mixed)"
         )
 
         return {

@@ -46,18 +46,12 @@ def exclude_per_turn_rows(df: pd.DataFrame) -> pd.DataFrame:
     return df.loc[~has_turn_index].copy()
 
 
-def select_latest_run_rows(df: pd.DataFrame) -> pd.DataFrame:
-    """Select the newest identifiable run per configuration.
+def run_configuration_columns(df: pd.DataFrame) -> list[str]:
+    return [column for column in _RUN_CONFIGURATION_COLUMNS if column in df.columns]
 
-    A run can contain multiple rows, typically one per concurrency level.
-    This selects the newest run cohort by its MLflow run ID when available,
-    otherwise by deployment UUID, while retaining every row in that cohort.
-    Rows without a stable run identifier are retained because they cannot be
-    safely assigned to a complete run cohort.
-    """
-    if df.empty:
-        return df.copy()
 
+def benchmark_run_ids(df: pd.DataFrame) -> pd.Series:
+    """Identify a run by its MLflow ID, falling back to its deployment UUID."""
     run_id = pd.Series(pd.NA, index=df.index, dtype="string")
     if "mlflow_run_id" in df.columns:
         mlflow_ids = df["mlflow_run_id"].astype("string").str.strip()
@@ -79,15 +73,28 @@ def select_latest_run_rows(df: pd.DataFrame) -> pd.DataFrame:
         )
         use_uuid = run_id.isna() & uuids.notna()
         run_id.loc[use_uuid] = uuids.loc[use_uuid].map(lambda value: f"uuid:{value}")
+    return run_id
 
+
+def select_latest_run_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Select the newest identifiable run per configuration.
+
+    A run can contain multiple rows, typically one per concurrency level.
+    This selects the newest run cohort by its MLflow run ID when available,
+    otherwise by deployment UUID, while retaining every row in that cohort.
+    Rows without a stable run identifier are retained because they cannot be
+    safely assigned to a complete run cohort.
+    """
+    if df.empty:
+        return df.copy()
+
+    run_id = benchmark_run_ids(df)
     identified_mask = run_id.notna()
     if not identified_mask.any():
         logger.warning("Cannot select latest benchmark run: no stable run IDs found")
         return df.copy()
 
-    configuration_columns = [
-        column for column in _RUN_CONFIGURATION_COLUMNS if column in df.columns
-    ]
+    configuration_columns = run_configuration_columns(df)
     work = df.copy()
     if not configuration_columns:
         work["_latest_configuration"] = "all"

@@ -4,6 +4,7 @@ This tool allows querying specific performance metrics for models, accelerators,
 """
 
 import asyncio
+from math import isfinite
 from typing import Any, Dict, Optional
 
 import pandas as pd
@@ -130,12 +131,15 @@ async def query_performance_metrics(
         # Prepare results
         results = []
         for _, row in limited_df.iterrows():
-            # Check if Grafana metrics are available (requires uuid + time range)
-            grafana_available = (
-                pd.notna(row.get("uuid")) and
-                pd.notna(row.get("guidellm_start_time_ms")) and
-                pd.notna(row.get("guidellm_end_time_ms"))
-            )
+            uuid = row.get("uuid")
+            start_ms = pd.to_numeric(row.get("guidellm_start_time_ms"), errors="coerce")
+            end_ms = pd.to_numeric(row.get("guidellm_end_time_ms"), errors="coerce")
+            grafana_window = None
+            if pd.notna(uuid) and str(uuid).strip() and isfinite(start_ms) and isfinite(end_ms):
+                start_time, end_time = int(start_ms / 1000), int(end_ms / 1000)
+                if start_time < end_time:
+                    grafana_window = {"start_time": str(start_time), "end_time": str(end_time)}
+            grafana_available = grafana_window is not None
             
             runtime_args = row.get("runtime_args")
             runtime_args = str(runtime_args) if pd.notna(runtime_args) else None
@@ -144,7 +148,7 @@ async def query_performance_metrics(
                 "accelerator": row.get("accelerator"),
                 "version": row.get("version"),
                 "TP": int(row.get("TP")) if pd.notna(row.get("TP")) else None,
-                "uuid": row.get("uuid") if pd.notna(row.get("uuid")) else None,
+                "uuid": uuid if pd.notna(uuid) else None,
                 "grafana_available": grafana_available,
                 "grafana_note": "GPU/vLLM metrics available via query_grafana_metrics" if grafana_available else "GPU metrics not available (missing time range data)",
                 "throughput": {
@@ -187,6 +191,8 @@ async def query_performance_metrics(
                     runtime_args and not include_full_runtime_args and len(runtime_args) > _MAX_RUNTIME_ARGS_CHARS
                 ),
             }
+            if grafana_window is not None:
+                result["grafana_time_range"] = grafana_window
             results.append(result)
 
         # Calculate summary statistics
