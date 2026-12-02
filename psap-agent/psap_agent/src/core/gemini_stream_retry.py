@@ -8,6 +8,10 @@ from typing import Any
 
 from google.genai.errors import APIError
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
+from langchain_core.load.serializable import (
+    SerializedConstructor,
+    SerializedNotImplemented,
+)
 from langchain_core.messages import BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -50,41 +54,37 @@ class GeminiModelUnavailableError(RuntimeError):
         }
 
 
-def _start_attempt_observation(model: str, attempt: int) -> Any:
+def _record_retry_attempt(model: str, attempt: int, outcome: dict[str, Any]) -> None:
+    status = outcome["status"]
+    level = {"retrying": "WARNING", "failed": "ERROR"}.get(status, "DEFAULT")
     try:
         client = get_client()
         if client.get_current_observation_id() is not None:
-            return client.start_observation(
-                as_type="span",
+            client.create_event(
                 name="gemini-stream-attempt",
                 metadata={
                     "model": model,
                     "attempt": attempt,
                     "max_attempts": _MAX_ATTEMPTS,
                 },
+                output=outcome,
+                level=level,
+                status_message=status,
             )
     except Exception:
-        logger.warning("Could not start Gemini attempt observation", exc_info=True)
-    return None
-
-
-def _finish_attempt_observation(observation: Any, outcome: dict[str, Any]) -> None:
-    if observation is None:
-        return
-    level = {"retrying": "WARNING", "failed": "ERROR"}.get(outcome["status"], "DEFAULT")
-    try:
-        try:
-            observation.update(
-                output=outcome, level=level, status_message=outcome["status"]
-            )
-        finally:
-            observation.end()
-    except Exception:
-        logger.warning("Could not finish Gemini attempt observation", exc_info=True)
+        logger.warning("Could not record Gemini attempt outcome", exc_info=True)
 
 
 class RetryingGeminiChatModel(ChatGoogleGenerativeAI):
     """Retry one model stream within its caller's existing deadline."""
+
+    name: str | None = ChatGoogleGenerativeAI.__name__
+
+    def to_json(self) -> SerializedConstructor | SerializedNotImplemented:
+        serialized = super().to_json()
+        # Langfuse falls back to the serialized class ID when there is no name.
+        serialized["name"] = self.get_name()
+        return serialized
 
     async def _astream(
         self,
@@ -99,7 +99,6 @@ class RetryingGeminiChatModel(ChatGoogleGenerativeAI):
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             sent_chunk = False
             outcome: dict[str, Any] = {"status": "interrupted"}
-            observation = _start_attempt_observation(self.model, attempt)
             try:
                 async with aclosing(
                     super()._astream(
@@ -135,7 +134,8 @@ class RetryingGeminiChatModel(ChatGoogleGenerativeAI):
                 outcome = {"status": "failed", "partial_output": sent_chunk}
                 raise
             finally:
-                _finish_attempt_observation(observation, outcome)
+                if attempt > 1 or outcome.get("status_code") in _RETRYABLE_STATUS_CODES:
+                    _record_retry_attempt(self.model, attempt, outcome)
 
             delay = 2 ** (attempt - 1) + random.uniform(0, 0.5)
             logger.info(

@@ -1,10 +1,12 @@
 """Exercise recovery at the Gemini stream boundary and within the agent graph."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from google.genai._api_client import HttpResponse
 from google.genai.errors import ServerError
 from langchain_core.messages import AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGenerationChunk
@@ -42,10 +44,8 @@ async def test_stream_recovers_after_tool_call_without_replaying_tool(
 ):
     tool_execution = Mock()
     had_tool_evidence = []
-    observations = [Mock(), Mock(), Mock()]
     langfuse = Mock()
     langfuse.get_current_observation_id.return_value = "active-observation"
-    langfuse.start_observation.side_effect = observations
     monkeypatch.setattr(gemini_stream_retry, "get_client", lambda: langfuse)
 
     @tool
@@ -100,17 +100,57 @@ async def test_stream_recovers_after_tool_call_without_replaying_tool(
     assert had_tool_evidence == [False, True, True]
     tool_execution.assert_called_once_with()
     backoff_sleep.assert_awaited_once()
-    assert [
-        call.kwargs["metadata"]["attempt"]
-        for call in langfuse.start_observation.call_args_list
-    ] == [1, 1, 2]
-    assert [span.update.call_args.kwargs["level"] for span in observations] == [
-        "DEFAULT",
-        "WARNING",
-        "DEFAULT",
-    ]
-    for span in observations:
-        span.end.assert_called_once_with()
+    attempts = [call.kwargs for call in langfuse.create_event.call_args_list]
+    assert [call["metadata"]["attempt"] for call in attempts] == [1, 2]
+    assert [call["level"] for call in attempts] == ["WARNING", "DEFAULT"]
+    assert [call["output"]["status"] for call in attempts] == ["retrying", "success"]
+
+
+@pytest.mark.asyncio
+async def test_healthy_stream_matches_original_model(
+    monkeypatch, gemini_model, backoff_sleep
+):
+    original = ChatGoogleGenerativeAI(
+        model=gemini_model.model, max_output_tokens=gemini_model.max_output_tokens
+    )
+    get_client = Mock()
+    monkeypatch.setattr(gemini_stream_retry, "get_client", get_client)
+    response = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": "Found evidence"}], "role": "model"},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 2,
+            "totalTokenCount": 12,
+        },
+    }
+    request_payloads = []
+    outputs = []
+    for model in (original, gemini_model):
+        request_once = AsyncMock(return_value=HttpResponse({}, [json.dumps(response)]))
+        monkeypatch.setattr(
+            model.client._api_client, "_async_request_once", request_once
+        )
+        outputs.append(
+            [
+                (chunk.content, chunk.usage_metadata)
+                async for chunk in model.astream("Investigate")
+            ]
+        )
+        request_once.assert_awaited_once()
+        request_payloads.append(request_once.await_args.args[0].data)
+
+    assert outputs[0] == outputs[1]
+    assert outputs[1][0][0] == "Found evidence"
+    assert outputs[1][0][1]["total_tokens"] == 12
+    assert request_payloads[0] == request_payloads[1]
+    assert original.to_json()["id"][-1] == gemini_model.to_json()["name"]
+    get_client.assert_not_called()
+    backoff_sleep.assert_not_awaited()
 
 
 @pytest.mark.asyncio
