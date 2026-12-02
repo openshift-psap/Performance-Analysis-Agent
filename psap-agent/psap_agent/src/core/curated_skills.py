@@ -48,7 +48,7 @@ _SKILLS: tuple[CuratedSkill, ...] = (
         name="grafana_metrics",
         filename="grafana_metrics.md",
         description="GPU/DCGM and vLLM metrics analysis from Grafana benchmark runs.",
-        triggers="Grafana, GPU utilization, temperature, power, KV cache, vLLM metrics",
+        triggers="Grafana, GPU utilization, temperature, power, KV-cache saturation, request queueing, vLLM metrics",
     ),
     CuratedSkill(
         name="deep_profiling",

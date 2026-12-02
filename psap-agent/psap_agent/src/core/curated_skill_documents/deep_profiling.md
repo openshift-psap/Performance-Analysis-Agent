@@ -28,7 +28,13 @@ descriptions, or general knowledge. Load the relevant workflow documents in one
    throughput, idle time, stream overlap, or scheduling unexplained. These
    analyses overlap in some evidence; do not run both automatically if one
    already answers the open question.
-5. Load `kernel_source_analysis` after profiling identifies a material kernel
+5. If the explanation depends on KV-cache saturation, queueing, or GPU
+   utilization, load `grafana_metrics` and query the matched deployment UUIDs
+   before writing the report. Choose the workload most relevant to the
+   hypothesis and request only the metrics that can test it. If telemetry is
+   unavailable after that attempt, report what was missing and leave the
+   mechanism unconfirmed.
+6. Load `kernel_source_analysis` after profiling identifies a material kernel
    or component. Prefer call stacks, then map the relevant kernels, fetch source
    for both versions, and inspect the actual code diff. Avoid broad source
    exploration before there is a concrete lead.

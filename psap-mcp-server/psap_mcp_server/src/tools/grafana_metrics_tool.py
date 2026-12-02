@@ -4,8 +4,10 @@ This tool fetches GPU and vLLM performance metrics from Grafana dashboards for s
 Supports both NVIDIA GPUs (DCGM metrics) and AMD MI300X GPUs (ROCm metrics).
 """
 
-from typing import Any, Dict, List, Optional
 from datetime import datetime
+from math import isfinite
+from typing import Any, Dict, List, Optional
+
 import httpx
 import pandas as pd
 
@@ -43,6 +45,22 @@ AMD_GPU_METRICS = {
 NVIDIA_ACCELERATORS = {"H200"}
 AMD_ACCELERATORS = {"MI300X"}
 
+_VLLM_METRIC_UNITS = {
+    "vllm_request_rate": "requests/second",
+    "vllm_request_total": "requests (cumulative counter)",
+    "vllm_kv_cache_usage": "fraction (1.0 = 100%)",
+    "vllm_requests_running": "requests",
+    "vllm_requests_waiting": "requests",
+    "vllm_ttft_avg": "seconds",
+    "vllm_tpot_avg": "seconds",
+    "vllm_e2e_latency_avg": "seconds",
+}
+_DEFAULT_GPU_METRICS = (
+    "gpu_utilization", "gpu_memory_used", "gpu_memory_free",
+    "gpu_temperature", "gpu_power_usage",
+)
+_SAMPLING_STEP_SECONDS = 60
+
 
 def get_accelerator_type(accelerator: str) -> str:
     """Determine if accelerator is NVIDIA or AMD based on name."""
@@ -65,6 +83,7 @@ async def query_grafana_metrics(
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     metrics: Optional[List[str]] = None,
+    metric_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Query vLLM and GPU metrics from Grafana for a specific benchmark run.
     
@@ -72,11 +91,11 @@ async def query_grafana_metrics(
     
     TOOL_NAME=query_grafana_metrics
     DISPLAY_NAME=Query Grafana vLLM and GPU Metrics for Benchmark Run
-    USECASE=Fetch real-time vLLM inference metrics AND GPU hardware metrics from Grafana for specific benchmark runs. Supports both NVIDIA (DCGM) and AMD MI300X (ROCm) GPUs.
-    INSTRUCTIONS=1. Provide deployment UUID from CSV, 2. Optionally specify specific metrics, 3. Get detailed vLLM and GPU metrics
-    INPUT_DESCRIPTION=deployment_uuid (str, required): Deployment UUID from consolidated_dashboard.csv; start_time (str, optional): Unix timestamp (default: from CSV); end_time (str, optional): Unix timestamp (default: from CSV); metrics (list[str], optional): Specific metrics to query (default: all metrics)
+    USECASE=Fetch recorded vLLM inference and GPU hardware metrics from Grafana for specific benchmark runs. Supports NVIDIA (DCGM) and AMD MI300X (ROCm) GPUs.
+    INSTRUCTIONS=Use the benchmark deployment UUID. For KV-cache pressure and queueing query vllm_kv_cache_usage, vllm_requests_running, and vllm_requests_waiting together. Use summaries, units, errors and time ranges; the default window is the whole benchmark.
+    INPUT_DESCRIPTION=deployment_uuid (str, required): Deployment UUID from consolidated_dashboard.csv; start_time/end_time (str, optional): Unix timestamps in seconds (defaults from CSV); metrics (list[str], optional): Exact tool metric keys; metric_type (str, optional): vllm, dcgm (GPU telemetry), or both
     OUTPUT_DESCRIPTION=Dictionary with vLLM metrics (request rates, latency) and GPU metrics (utilization, memory, temperature, power) - automatically uses correct metric names for NVIDIA or AMD GPUs
-    EXAMPLES=query_grafana_metrics(deployment_uuid="94794a83-14a6-4dc0-8dc2-81645a7b05e6"), query_grafana_metrics(deployment_uuid="abc123", metrics=["gpu_utilization", "vllm_requests"])
+    EXAMPLES=query_grafana_metrics(deployment_uuid="94794a83-14a6-4dc0-8dc2-81645a7b05e6", metrics=["vllm_kv_cache_usage", "vllm_requests_running", "vllm_requests_waiting"])
     PREREQUISITES=Grafana API token set in GRAFANA_API_TOKEN environment variable, deployment UUID from performance data, data within retention period (typically 7 days)
     RELATED_TOOLS=query_performance_metrics, compare_configurations
     
@@ -88,7 +107,7 @@ async def query_grafana_metrics(
             **vLLM Metrics:**
             - "vllm_request_rate": Request rate (requests/sec)
             - "vllm_request_total": Total successful requests (counter)
-            - "vllm_kv_cache_usage": KV cache usage percentage
+            - "vllm_kv_cache_usage": Fraction of used KV-cache blocks (1.0 = 100%)
             - "vllm_requests_running": Number of requests currently running
             - "vllm_requests_waiting": Number of requests waiting
             - "vllm_ttft_avg": Average Time to First Token (seconds)
@@ -105,12 +124,12 @@ async def query_grafana_metrics(
             - "gpu_mem_clock": Memory clock speed (MHz)
             
             **AMD MI300X Additional Metrics:**
-            - "gpu_hbm_temperature": HBM memory temperature (Celsius)
+            - "gpu_memory_temperature": GPU memory temperature (Celsius)
             - "gpu_energy_consumed": Total energy consumption (Joules)
-            - "gpu_tensor_activity": Tensor/MMA core utilization (%)
             - "gpu_memory_controller_activity": Memory controller activity (%)
             
-            - "all": All available metrics (default)
+            - "all": Default metrics for the selected category
+        metric_type: "vllm", "dcgm" (GPU metrics for NVIDIA or AMD), or "both".
     
     Returns:
         Dictionary containing:
@@ -124,6 +143,10 @@ async def query_grafana_metrics(
         - summary: Aggregated statistics (min, max, avg, p50, p95, p99) for each metric
         - message: Status message
     """
+    metric_type = (metric_type or "both").strip().lower()
+    metric_prefix = {"vllm": "vllm_", "dcgm": "gpu_", "both": ""}.get(metric_type)
+    if metric_prefix is None:
+        return {"status": "error", "message": "metric_type must be vllm, dcgm, or both."}
     # Validate Grafana configuration
     if not settings.GRAFANA_API_TOKEN:
         return {
@@ -135,6 +158,7 @@ async def query_grafana_metrics(
     # Load run metadata from CSV (time range, TP value, accelerator type, etc.)
     tp_value = None
     model_name = None
+    version = None
     accelerator = None
     accelerator_vendor = "nvidia"  # Default
     
@@ -151,18 +175,17 @@ async def query_grafana_metrics(
             accelerator = row.get("accelerator", "")
             accelerator_vendor = get_accelerator_type(accelerator)
             
-            # Use Unix timestamps directly (divide ms by 1000)
-            if not start_time or not end_time:
-                start_ms = row.get("guidellm_start_time_ms")
-                end_ms = row.get("guidellm_end_time_ms")
-                
-                if start_ms and end_ms:
-                    start_time = str(int(start_ms / 1000))
-                    end_time = str(int(end_ms / 1000))
+            start_ms = row.get("guidellm_start_time_ms")
+            end_ms = row.get("guidellm_end_time_ms")
+            if start_time is None and pd.notna(start_ms):
+                start_time = str(int(start_ms / 1000))
+            if end_time is None and pd.notna(end_ms):
+                end_time = str(int(end_ms / 1000))
             
             # Get TP value (number of GPUs used)
             tp_value = int(row.get("TP")) if pd.notna(row.get("TP")) else None
             model_name = row.get("model")
+            version = row.get("version")
     except Exception as e:
         return {
             "status": "error",
@@ -176,83 +199,68 @@ async def query_grafana_metrics(
             "message": "Time range not found in CSV and not provided. Please specify start_time and end_time.",
             "deployment_uuid": deployment_uuid,
         }
+    try:
+        start_unix, end_unix = int(start_time), int(end_time)
+        if start_unix >= end_unix:
+            raise ValueError
+    except (TypeError, ValueError):
+        return {
+            "status": "error",
+            "message": "Provide increasing start_time and end_time as Unix timestamps in seconds.",
+            "deployment_uuid": deployment_uuid,
+        }
     
     # Select GPU metric mappings based on accelerator type
     gpu_metric_map = AMD_GPU_METRICS if accelerator_vendor == "amd" else NVIDIA_GPU_METRICS
     
-    # If no specific metrics requested, fetch all available for this GPU type
+    # Resolve the requested metric group before making any Grafana calls.
     if not metrics or "all" in metrics:
-        base_metrics = [
-            # vLLM metrics (same for all GPUs)
-            "vllm_request_rate",
-            "vllm_request_total",
-            "vllm_kv_cache_usage",
-            "vllm_requests_running",
-            "vllm_ttft_avg",
-            "vllm_tpot_avg",
-            "vllm_e2e_latency_avg",
-            # Common GPU metrics
-            "gpu_utilization",
-            "gpu_memory_used",
-            "gpu_memory_free",
-            "gpu_temperature",
-            "gpu_power_usage",
-        ]
-        
-        # Add AMD-specific metrics if applicable
+        metrics = [*_VLLM_METRIC_UNITS, *_DEFAULT_GPU_METRICS]
         if accelerator_vendor == "amd":
-            base_metrics.extend([
-                "gpu_hbm_temperature",
+            metrics.extend([
+                "gpu_memory_temperature",
                 "gpu_energy_consumed",
-                "gpu_tensor_activity",
                 "gpu_memory_controller_activity",
             ])
-        
-        metrics = base_metrics
+    metrics = list(dict.fromkeys(metric for metric in metrics if metric.startswith(metric_prefix)))
+    if not metrics:
+        return {"status": "error", "message": f"No requested metrics match {metric_type}."}
+    needs_gpu = any(metric in gpu_metric_map for metric in metrics)
     
     # First, query a vLLM metric to get the cluster label (needed for DCGM metrics)
     # DCGM metrics don't have deployment_uuid label, but they have cluster label
     cluster_name = None
     
-    # Try to get cluster from vLLM metrics
-    async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
-        url = f"{settings.GRAFANA_URL}/api/datasources/uid/{settings.GRAFANA_DATASOURCE_UID}/resources/api/v1/query_range"
-        headers = {
-            "Authorization": f"Bearer {settings.GRAFANA_API_TOKEN}",
-            "Content-Type": "application/json",
-        }
-        
-        # Query a simple vLLM metric to get cluster
-        try:
-            int(start_time)
-            start_unix = start_time
-            end_unix = end_time
-        except (ValueError, TypeError):
-            return {
-                "status": "error",
-                "message": "ISO timestamp format not supported. Please provide Unix timestamps or let the tool load times from CSV using deployment_uuid.",
-                "deployment_uuid": deployment_uuid,
+    if needs_gpu:
+        # Try to get cluster from vLLM metrics
+        async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+            url = f"{settings.GRAFANA_URL}/api/datasources/uid/{settings.GRAFANA_DATASOURCE_UID}/resources/api/v1/query_range"
+            headers = {
+                "Authorization": f"Bearer {settings.GRAFANA_API_TOKEN}",
+                "Content-Type": "application/json",
             }
-        
-        params = {
-            "query": f'vllm:request_success_total{{deployment_uuid="{deployment_uuid}"}}',
-            "start": start_unix,
-            "end": end_unix,
-            "step": "300",
-        }
-        
-        try:
-            response = await client.get(url, params=params, headers=headers)
-            if response.status_code == 200:
-                data = response.json()
-                results_data = data.get("data", {}).get("result", [])
-                if results_data:
-                    # Extract cluster from first result
-                    cluster_name = results_data[0].get("metric", {}).get("cluster")
-        except Exception:
-            pass  # Will handle missing cluster later
-    
-    if not cluster_name:
+
+            params = {
+                "query": f'vllm:request_success_total{{deployment_uuid="{deployment_uuid}"}}',
+                "start": start_unix,
+                "end": end_unix,
+                "step": "300",
+            }
+
+            try:
+                response = await client.get(url, params=params, headers=headers)
+                if response.status_code == 200:
+                    data = response.json()
+                    results_data = data.get("data", {}).get("result", [])
+                    if results_data:
+                        # Extract cluster from first result
+                        cluster_name = results_data[0].get("metric", {}).get("cluster")
+            except Exception:
+                pass  # Will handle missing cluster later
+
+    if not needs_gpu:
+        cluster_note = "Only deployment-scoped metrics were requested."
+    elif not cluster_name:
         # If no cluster found, can only query vLLM metrics
         cluster_note = "GPU metrics unavailable (cluster not found)"
     else:
@@ -294,7 +302,7 @@ async def query_grafana_metrics(
     # This ensures all GPU metrics use the same GPU IDs
     identified_active_gpus = None
     
-    if tp_value and cluster_name:
+    if needs_gpu and tp_value and cluster_name:
         # Query GPU utilization to identify which GPUs are actually being used
         # Use correct metric based on GPU vendor
         gpu_util_metric = "gpu_gfx_activity" if accelerator_vendor == "amd" else "DCGM_FI_DEV_GPU_UTIL"
@@ -343,7 +351,7 @@ async def query_grafana_metrics(
                         if gpu_activity:
                             sorted_gpus = sorted(gpu_activity.items(), key=lambda x: x[1], reverse=True)
                             identified_active_gpus = [gpu_id for gpu_id, _ in sorted_gpus[:tp_value]]
-            except Exception as e:
+            except Exception:
                 # If we can't identify active GPUs, we'll fall back to the old behavior
                 pass
     
@@ -358,7 +366,8 @@ async def query_grafana_metrics(
     async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
         for metric_name in metrics:
             if metric_name not in metric_queries:
-                errors.append(f"Unknown metric: {metric_name}")
+                reason = "cluster could not be resolved" if metric_name in gpu_metric_map else "unknown metric"
+                errors.append(f"{metric_name}: {reason}")
                 continue
             
             query = metric_queries[metric_name]
@@ -368,22 +377,6 @@ async def query_grafana_metrics(
                 # Correct endpoint format: /api/datasources/uid/{uid}/resources/...
                 url = f"{settings.GRAFANA_URL}/api/datasources/uid/{settings.GRAFANA_DATASOURCE_UID}/resources/api/v1/query_range"
                 
-                # Ensure we have Unix timestamps (Prometheus API requirement)
-                # Check if already Unix timestamps (numeric strings) or ISO format
-                try:
-                    # Try to use as-is if it's already a Unix timestamp
-                    int(start_time)
-                    start_unix = start_time
-                    end_unix = end_time
-                except (ValueError, TypeError):
-                    # Not a Unix timestamp, must be ISO format - not currently supported
-                    # Use Unix timestamps from CSV via deployment_uuid parameter
-                    return {
-                        "status": "error",
-                        "message": "ISO timestamp format not supported. Please provide Unix timestamps or let the tool load times from CSV using deployment_uuid.",
-                        "deployment_uuid": deployment_uuid,
-                    }
-                
                 # Calculate appropriate step size to avoid "exceeded maximum resolution" error
                 # Grafana limits to 11,000 points per series
                 # For typical benchmark runs (1-2 hours), use 1 minute resolution
@@ -391,7 +384,7 @@ async def query_grafana_metrics(
                     "query": query,
                     "start": start_unix,
                     "end": end_unix,
-                    "step": "60",  # 60 seconds (1 minute resolution)
+                    "step": str(_SAMPLING_STEP_SECONDS),
                 }
                 
                 headers = {
@@ -429,23 +422,15 @@ async def query_grafana_metrics(
                                     # gpu label; fall back to series index.
                                     gpu_id_key = idx
 
-                                if gpu_id_key not in gpu_data:
-                                    gpu_data[gpu_id_key] = []
-
-                                for timestamp, value in values:
-                                    gpu_data[gpu_id_key].append({
-                                        "timestamp": timestamp,
-                                        "value": float(value),
-                                        "labels": labels,
-                                    })
                             else:
-                                # Non-DCGM metrics - include all
-                                if "all" not in gpu_data:
-                                    gpu_data["all"] = []
-                                for timestamp, value in values:
-                                    gpu_data["all"].append({
+                                gpu_id_key = "all"
+                            points = gpu_data.setdefault(gpu_id_key, [])
+                            for timestamp, value in values:
+                                number = float(value)
+                                if isfinite(number):
+                                    points.append({
                                         "timestamp": timestamp,
-                                        "value": float(value),
+                                        "value": number,
                                         "labels": labels,
                                     })
                         
@@ -534,13 +519,16 @@ async def query_grafana_metrics(
                                 source = "identified from GPU utilization" if identified_active_gpus is not None else "filtered by activity"
                                 summary["gpu_note"] = f"Statistics from GPU(s): {gpu_list} (TP={tp_value}, {source})" if tp_value else f"Statistics from GPU(s): {gpu_list}"
                         else:
-                            summary = {"message": "No data points found"}
+                            errors.append(f"{metric_name}: No usable data points found")
+                            continue
                         
                         results[metric_name] = {
                             "summary": summary,
                             "total_points": len(metric_data),
                             "sample_points": metric_data[:5],
                         }
+                        if metric_name in _VLLM_METRIC_UNITS:
+                            results[metric_name]["unit"] = _VLLM_METRIC_UNITS[metric_name]
                     else:
                         errors.append(f"{metric_name}: No data found")
                 else:
@@ -550,10 +538,9 @@ async def query_grafana_metrics(
                 errors.append(f"{metric_name}: {str(e)}")
     
     if not results:
-        vendor_label = "ROCm" if accelerator_vendor == "amd" else "DCGM"
         return {
             "status": "error",
-            "message": f"No metrics could be retrieved for {accelerator} ({vendor_label}). Errors: {'; '.join(errors)}",
+            "message": f"No requested Grafana metrics could be retrieved. {'; '.join(errors)}",
             "deployment_uuid": deployment_uuid,
             "accelerator": accelerator,
             "accelerator_vendor": accelerator_vendor,
@@ -564,7 +551,7 @@ async def query_grafana_metrics(
                 "start_iso": datetime.fromtimestamp(int(start_time)).isoformat(),
                 "end_iso": datetime.fromtimestamp(int(end_time)).isoformat(),
             },
-            "note": f"Expected {vendor_label} metrics for {accelerator}. Check if metrics are being collected for cluster '{cluster_name}'.",
+            "note": cluster_note,
         }
     
     # Count vLLM vs GPU metrics
@@ -586,11 +573,14 @@ async def query_grafana_metrics(
     expected_start_iso = datetime.fromtimestamp(int(start_time)).isoformat()
     expected_end_iso = datetime.fromtimestamp(int(end_time)).isoformat()
     
-    data_range_note = ""
-    if actual_end_iso and actual_end_iso != expected_end_iso:
-        duration_expected = (int(end_time) - int(start_time)) / 60  # minutes
-        duration_actual = (actual_end_time - actual_start_time) / 60 if actual_start_time and actual_end_time else 0
-        data_range_note = f"⚠️ CSV indicates run duration of {duration_expected:.1f} min, but Grafana data only available for {duration_actual:.1f} min (possible data retention/collection issue)"
+    # A range query samples on a grid. The last sample need not land exactly
+    # on the requested end time.
+    covers_window = (
+        actual_start_time is not None
+        and actual_end_time is not None
+        and actual_start_time - start_unix < _SAMPLING_STEP_SECONDS
+        and end_unix - actual_end_time < _SAMPLING_STEP_SECONDS
+    )
     
     return {
         "status": "success",
@@ -599,6 +589,8 @@ async def query_grafana_metrics(
         "accelerator_vendor": accelerator_vendor,
         "cluster": cluster_name,
         "model": model_name,
+        "version": version,
+        "sampling_step_seconds": _SAMPLING_STEP_SECONDS,
         "tensor_parallelism": {
             "tp": tp_value,
             "note": f"Using {tp_value} GPU(s)" if tp_value else "TP value not available"
@@ -608,7 +600,7 @@ async def query_grafana_metrics(
             "end": end_time,
             "start_iso": expected_start_iso,
             "end_iso": expected_end_iso,
-            "note": "Time range from CSV (guidellm_start_time_ms/guidellm_end_time_ms)"
+            "note": "Requested window, defaulting to the benchmark timestamps in the CSV"
         },
         "time_range_actual": {
             "start": str(int(actual_start_time)) if actual_start_time else None,
@@ -618,8 +610,11 @@ async def query_grafana_metrics(
             "note": "Actual time range of data found in Grafana"
         },
         "data_completeness": {
-            "complete": actual_end_iso == expected_end_iso if actual_end_iso else False,
-            "note": data_range_note if data_range_note else "✅ Data complete for full benchmark duration"
+            "complete": covers_window and not errors,
+            "note": (
+                "Combined samples reach both edges of the requested window within one sampling step."
+                if covers_window else "Combined samples do not cover the requested window."
+            ) + (" Some requested metrics are missing or failed." if errors else "")
         },
         "metrics": results,
         "errors": errors if errors else None,

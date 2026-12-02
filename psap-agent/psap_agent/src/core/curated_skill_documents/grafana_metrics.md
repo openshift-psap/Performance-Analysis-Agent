@@ -7,30 +7,44 @@ not exact.
 
 ## Retrieve a valid benchmark run first
 
-For a named run, resolve model, version, accelerator, and profile before
-querying. Use `query_performance_metrics` to identify the benchmark run and
-its UUID, then check its `grafana_available` and `grafana_note` fields.
+Reuse deployment UUIDs from earlier benchmark evidence when the model, version,
+accelerator, TP, and profile match. Otherwise, use `query_performance_metrics`
+to find the exact UUIDs and check `grafana_available` and `grafana_note`.
 
-1. If Grafana is unavailable, tell the user that the run lacks the required UUID
-   and GuideLLM timestamps; do not attempt to invent GPU metrics.
-2. If it is available, call `query_grafana_metrics` with the UUID.
+1. If the required UUID or GuideLLM timestamps are missing, state what is
+   missing. A positive availability flag confirms run metadata, and the query
+   still needs to check for stored samples.
+2. For one run, call `query_grafana_metrics` with the UUID. For two runs, call
+   `compare_grafana_metrics` once with baseline first and current second.
 
-The Grafana tool automatically resolves the benchmark time range and cluster.
-Its `data` array is truncated for display. Always report values from the
-tool-provided `summary` field rather than calculating statistics from `data`.
-Format returned statistics as bullet lists.
+Use the statistics in the returned `summary` field, plus units, time range, and errors.
+`sample_points` contains only the first few samples. Do not use it to
+reconstruct the time series or compute independent statistics.
 
 ## Compare runs
 
 Use `compare_grafana_metrics` for a direct run-to-run comparison. Set
 `metric_type='dcgm'` for GPU, utilization, temperature, or power requests;
 `metric_type='vllm'` for request-rate, latency, or cache requests; otherwise
-use `both`.
+use `both`. Pass the exact `metrics` needed to evaluate the hypothesis.
 
-Present significant changes by category. For each metric, show its direction,
-average percentage change, and the two average values. Omit changes of 5% or
-less unless the user requests all metrics; do not list every percentile in a
-comparison summary.
+- For KV-cache pressure and queueing, request `vllm_kv_cache_usage`,
+  `vllm_requests_running`, and `vllm_requests_waiting` together. Check the average
+  and sampled maximum of KV-cache use and waiting requests. The cache gauge
+  is a fraction (0.96 means 96%); running requests describe scheduler occupancy
+  and do not measure per-step batch size.
+- For a GPU utilization hypothesis, start with `gpu_utilization`. Add memory,
+  power, or clock metrics when they address a specific question. Check how the
+  tool identified the active GPUs before attributing cluster telemetry to a run.
+- Check coverage and query errors for both runs. Compare the benchmark window
+  by default. Claim behavior at a particular concurrency only when its time
+  interval is independently known and the telemetry was queried for that
+  interval. For an exact subwindow, use `query_grafana_metrics` on each run with
+  the corresponding start and end times in Unix seconds.
+- Report observations in their units and explain remaining gaps. A sampled
+  maximum near capacity does not establish when or for how long saturation
+  occurred. When the question is about saturation or queueing, include the
+  relevant values even when their averages differ by less than 5%.
 
 ## Link to Grafana
 
