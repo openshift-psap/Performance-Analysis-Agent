@@ -1,5 +1,6 @@
 """Tool to compare vLLM and DCGM metrics between two benchmark runs."""
 
+import asyncio
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -8,6 +9,23 @@ from .benchmark_row_selection import select_latest_run_rows
 from .grafana_metrics_tool import query_grafana_metrics
 from .performance_data_loader import load_rhaiis_data
 from .profile_utils import parse_profile
+
+
+def _run_info(data: dict, uuid: str) -> dict:
+    return {
+        "uuid": uuid,
+        "model": data.get("model"),
+        "version": data.get("version"),
+        "profile": data.get("profile"),
+        "cluster": data.get("cluster"),
+        "time_range": data.get("time_range_expected"),
+        "time_range_actual": data.get("time_range_actual"),
+        "data_completeness": data.get("data_completeness"),
+        "metrics_available": sorted(data.get("metrics", {})),
+        "errors": data.get("errors") or (
+            [data["message"]] if data.get("status") != "success" and data.get("message") else None
+        ),
+    }
 
 
 async def compare_grafana_metrics(
@@ -29,8 +47,8 @@ async def compare_grafana_metrics(
     TOOL_NAME=compare_grafana_metrics
     DISPLAY_NAME=Compare Grafana Metrics Between Runs
     USECASE=Compare GPU utilization, temperature, power, and vLLM metrics between two different benchmark runs
-    INSTRUCTIONS=1. Provide either UUIDs or model+version+accelerator+profile for both runs, 2. Optionally specify metric_type ('dcgm', 'vllm', or 'both'), 3. Tool will fetch and compare the specified metrics
-    INPUT_DESCRIPTION=run1_uuid (str, optional): UUID of first run; run2_uuid (str, optional): UUID of second run; run1_model/version/accelerator/profile (str, optional): Details for first run; run2_model/version/accelerator/profile (str, optional): Details for second run; metrics (list, optional): Specific metrics to compare; metric_type (str, optional): Type of metrics ('dcgm', 'vllm', or 'both' - default is 'both')
+    INSTRUCTIONS=Use matched baseline and current deployment UUIDs and pass run1_profile and run2_profile for the workload being compared. For queueing/cache pressure, use metric_type='vllm' and metrics=['vllm_kv_cache_usage', 'vllm_requests_running', 'vllm_requests_waiting']. Check coverage and query errors for both runs before drawing conclusions.
+    INPUT_DESCRIPTION=run1_uuid/run2_uuid (str, optional): Deployment UUIDs; run1_profile/run2_profile (str, optional): Input/output workload such as 8k/800, including when UUIDs are supplied; run1_model/version/accelerator and run2_model/version/accelerator (str, optional): Configuration when UUID is unknown; metrics (list, optional): Specific metrics to compare; metric_type (str, optional): 'dcgm', 'vllm', or 'both'
     OUTPUT_DESCRIPTION=Dictionary with comparison of metrics between the two runs, including differences and percentage changes
     
     Args:
@@ -39,11 +57,11 @@ async def compare_grafana_metrics(
         run1_model: Model name for first run (if UUID not provided)
         run1_version: Version for first run (if UUID not provided)
         run1_accelerator: Accelerator for first run (if UUID not provided)
-        run1_profile: Profile for first run (if UUID not provided)
+        run1_profile: Workload profile for the first run, with or without its UUID.
         run2_model: Model name for second run (if UUID not provided)
         run2_version: Version for second run (if UUID not provided)
         run2_accelerator: Accelerator for second run (if UUID not provided)
-        run2_profile: Profile for second run (if UUID not provided)
+        run2_profile: Workload profile for the second run, with or without its UUID.
         metrics: List of specific metrics to compare (optional)
         metric_type: Type of metrics to compare - 'dcgm' for GPU metrics only, 'vllm' for vLLM metrics only, 'both' for all metrics (default: 'both')
         
@@ -57,7 +75,10 @@ async def compare_grafana_metrics(
     """
     
     try:
-        df = load_rhaiis_data()
+        metric_type = (metric_type or "both").strip().lower()
+        if metric_type not in {"vllm", "dcgm", "both"}:
+            return {"status": "error", "message": "metric_type must be vllm, dcgm, or both."}
+        df = load_rhaiis_data() if not (run1_uuid and run2_uuid) else None
         
         # Helper function to find UUID from parameters
         def find_uuid(model, version, accelerator, profile, run_label):
@@ -121,19 +142,31 @@ async def compare_grafana_metrics(
                 }
         
         # Query Grafana metrics for both runs
-        run1_data = await query_grafana_metrics(deployment_uuid=run1_uuid, metrics=metrics)
-        run2_data = await query_grafana_metrics(deployment_uuid=run2_uuid, metrics=metrics)
+        run1_data, run2_data = await asyncio.gather(
+            query_grafana_metrics(
+                deployment_uuid=run1_uuid, metrics=metrics, metric_type=metric_type, profile=run1_profile,
+            ),
+            query_grafana_metrics(
+                deployment_uuid=run2_uuid, metrics=metrics, metric_type=metric_type, profile=run2_profile,
+            ),
+        )
+        run_info = {
+            "run1_info": _run_info(run1_data, run1_uuid),
+            "run2_info": _run_info(run2_data, run2_uuid),
+        }
         
         if run1_data.get('status') != 'success':
             return {
                 "status": "error",
-                "message": f"Failed to fetch metrics for Run 1: {run1_data.get('message')}"
+                "message": f"Failed to fetch metrics for Run 1: {run1_data.get('message')}",
+                **run_info,
             }
         
         if run2_data.get('status') != 'success':
             return {
                 "status": "error",
-                "message": f"Failed to fetch metrics for Run 2: {run2_data.get('message')}"
+                "message": f"Failed to fetch metrics for Run 2: {run2_data.get('message')}",
+                **run_info,
             }
         
         # Compare metrics
@@ -149,22 +182,8 @@ async def compare_grafana_metrics(
         if not common_metrics:
             return {
                 "status": "error",
-                "message": "No common metrics found between the two runs."
-            }
-        
-        # Filter metrics based on metric_type
-        if metric_type and metric_type.lower() != 'both':
-            if metric_type.lower() == 'dcgm':
-                # Filter to only DCGM metrics (GPU-related)
-                common_metrics = {m for m in common_metrics if any(keyword in m.lower() for keyword in ['gpu', 'dcgm', 'temperature', 'power', 'memory', 'utilization'])}
-            elif metric_type.lower() == 'vllm':
-                # Filter to only vLLM metrics
-                common_metrics = {m for m in common_metrics if 'vllm' in m.lower() or any(keyword in m.lower() for keyword in ['request', 'latency', 'cache', 'token'])}
-        
-        if not common_metrics:
-            return {
-                "status": "error",
-                "message": f"No {metric_type if metric_type else 'common'} metrics found between the two runs."
+                "message": "No common metrics found between the two runs.",
+                **run_info,
             }
         
         for metric_name in sorted(common_metrics):
@@ -177,11 +196,27 @@ async def compare_grafana_metrics(
             metric_comparison = {
                 "run1": run1_summary,
                 "run2": run2_summary,
+                "coverage": {"run1": run1_metric.get("coverage"), "run2": run2_metric.get("coverage")},
                 "differences": {}
             }
+            unit1, unit2 = run1_metric.get("unit"), run2_metric.get("unit")
+            if unit1 != unit2:
+                metric_comparison["units"] = {"run1": unit1, "run2": unit2}
+                metric_comparison["note"] = "Differences unavailable because the units differ."
+            elif unit1 is not None:
+                metric_comparison["unit"] = unit1
+            if "summary_basis" in run1_metric or "summary_basis" in run2_metric:
+                metric_comparison["summary_basis"] = {
+                    "run1": run1_metric.get("summary_basis"),
+                    "run2": run2_metric.get("summary_basis"),
+                }
+            if unit1 != unit2:
+                comparison[metric_name] = metric_comparison
+                continue
+            precision = 6 if unit1 == "seconds" else 2
             
             # Calculate differences for numerical values
-            for stat_key in ['avg', 'min', 'max', 'p50', 'p95', 'p99']:
+            for stat_key in ['avg', 'min', 'max', 'p50', 'p95', 'p99', 'total_increase']:
                 if stat_key in run1_summary and stat_key in run2_summary:
                     val1 = run1_summary[stat_key]
                     val2 = run2_summary[stat_key]
@@ -191,7 +226,7 @@ async def compare_grafana_metrics(
                         pct_change = ((val2 - val1) / val1 * 100) if val1 != 0 else None
                         
                         metric_comparison['differences'][stat_key] = {
-                            "absolute_difference": round(diff, 2),
+                            "absolute_difference": round(diff, precision),
                             "percentage_change": round(pct_change, 2) if pct_change is not None else None,
                             "direction": "increased" if diff > 0 else "decreased" if diff < 0 else "no change"
                         }
@@ -217,25 +252,12 @@ async def compare_grafana_metrics(
         
         return {
             "status": "success",
-            "run1_info": {
-                "uuid": run1_uuid,
-                "model": run1_data.get('model'),
-                "version": run1_data.get('version'),
-                "cluster": run1_data.get('cluster'),
-                "time_range": run1_data.get('time_range_expected')
-            },
-            "run2_info": {
-                "uuid": run2_uuid,
-                "model": run2_data.get('model'),
-                "version": run2_data.get('version'),
-                "cluster": run2_data.get('cluster'),
-                "time_range": run2_data.get('time_range_expected')
-            },
+            **run_info,
             "comparison": comparison,
             "summary": summary,
             "message": f"Successfully compared {len(comparison)} {metric_type if metric_type else 'all'} metrics between the two runs.",
             "note": "Percentage changes greater than 5% are highlighted in the summary. Changes show the direction from Run 1 to Run 2.",
-            "metric_type": metric_type if metric_type else "both"
+            "metric_type": metric_type,
         }
         
     except Exception as e:

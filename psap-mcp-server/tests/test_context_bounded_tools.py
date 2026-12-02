@@ -180,7 +180,8 @@ async def test_energy_queries_are_concurrent_but_limited(monkeypatch):
     peak = 0
     calls = 0
 
-    async def power(uuid):
+    async def power(uuid, profile):
+        assert profile == "1000/1000"
         nonlocal active, peak, calls
         active += 1
         peak = max(peak, active)

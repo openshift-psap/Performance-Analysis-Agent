@@ -54,7 +54,9 @@ def test_curated_skills_cover_the_migrated_legacy_workflow_rules():
         "grafana_metrics": (
             "`grafana_available`",
             "GuideLLM timestamps",
-            "`summary` field",
+            "`grafana_time_range.start_time`",
+            "`metrics[metric].summary`",
+            "`comparison[metric].run1`",
         ),
         "pytorch_profiles": (
             "call `analyze_pytorch_profile` or `compare_pytorch_profiles` directly",
