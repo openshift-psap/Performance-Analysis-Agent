@@ -65,6 +65,7 @@ def _start_langfuse_root_observation(
         for key, value in {
             "model": request.model,
             "reasoning_effort": request.reasoning_effort,
+            "thinking_level": request.thinking_level,
         }.items()
         if value is not None
     }
@@ -251,6 +252,7 @@ class AgentManager:
             enable_checkpointing=True,
             model_name=request.model,
             reasoning_effort=request.reasoning_effort,
+            thinking_level=request.thinking_level,
         ) as persistent_agent:
             observation_context = None
             root_observation = None

@@ -33,6 +33,7 @@ from psap_agent.src.core.model_factory import (
 )
 from psap_agent.src.core.prompt import get_system_prompt
 from psap_agent.src.core.storage import get_global_checkpoint
+from psap_agent.src.schema import GeminiThinkingLevel
 from psap_agent.src.settings import settings
 from psap_agent.utils.pylogger import get_python_logger
 
@@ -122,6 +123,7 @@ async def get_psap_agent(
     enable_checkpointing: bool = True,
     model_name: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
+    thinking_level: GeminiThinkingLevel | None = None,
 ):
     """Get a fully initialized PSAP agent.
 
@@ -137,6 +139,7 @@ async def get_psap_agent(
         model_name: Optional model name override. Falls back to settings.GEMINI_MODEL.
         reasoning_effort: Optional OpenAI reasoning effort override. Ignored by
             Gemini and Claude models.
+        thinking_level: Optional override for Gemini 4 Argon and Neon.
 
     Yields:
         The initialized PSAP agent instance.
@@ -206,6 +209,7 @@ async def get_psap_agent(
                 max_output_tokens=16384,
                 cached_content=cache_name,
                 reasoning_effort=reasoning_effort,
+                thinking_level=thinking_level,
             )
         except Exception as e:
             logger.warning(f"Failed to initialize caching: {e}. Falling back to non-cached mode.")
@@ -214,6 +218,7 @@ async def get_psap_agent(
                 temperature=0.3,
                 max_output_tokens=16384,
                 reasoning_effort=reasoning_effort,
+                thinking_level=thinking_level,
             )
     else:
         if provider == "openai":
@@ -236,6 +241,7 @@ async def get_psap_agent(
             temperature=0.3,
             max_output_tokens=16384,
             reasoning_effort=reasoning_effort,
+            thinking_level=thinking_level,
         )
 
     selected_model, budgeted_prompt = _budgeted_model_and_prompt(

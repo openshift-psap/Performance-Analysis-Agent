@@ -5,10 +5,14 @@ request/response validation, data serialization, and API documentation
 for the PSAP agent service.
 """
 
-from typing import Any, Literal, NotRequired
+from typing import Any, Literal, NotRequired, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from typing_extensions import TypedDict
+
+from psap_agent.src.settings import settings
+
+GeminiThinkingLevel = Literal["low", "medium", "high"]
 
 
 class UserInput(BaseModel):
@@ -69,6 +73,19 @@ class StreamRequest(UserInput):
         default=None,
         examples=["medium", "xhigh"],
     )
+    thinking_level: GeminiThinkingLevel | None = Field(
+        description="Optional thinking level for Gemini 4 Argon and Neon.",
+        default=None,
+        examples=["medium", "high"],
+    )
+
+    @model_validator(mode="after")
+    def validate_thinking_level_model(self) -> Self:
+        if self.thinking_level is not None:
+            model = (self.model or settings.GEMINI_MODEL).strip().lower().removeprefix("models/")
+            if model not in {"gemini-4-argon", "gemini-4-neon"}:
+                raise ValueError("thinking_level is available for Gemini 4 Argon and Neon")
+        return self
 
 
 class ToolCall(TypedDict):

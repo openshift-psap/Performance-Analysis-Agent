@@ -29,6 +29,7 @@ AI_TRANSPARENCY_NOTICE = (
 _AGENT_STREAM_READ_TIMEOUT_CUSHION_SECONDS = 60
 _DEFAULT_AGENT_RESPONSE_TIMEOUT_SECONDS = 600
 _DEFAULT_ARGON_AGENT_RESPONSE_TIMEOUT_SECONDS = 900
+_GEMINI_THINKING_DEFAULTS = {"gemini-4-argon": "Medium", "gemini-4-neon": "High"}
 
 
 def get_logo_base64():
@@ -148,11 +149,33 @@ def _start_new_conversation() -> None:
 
 
 def apply_custom_css():
-    """Inject custom CSS for button styling and optional dark mode."""
+    """Apply the app theme and compact sidebar layout."""
     dark = st.session_state.get("dark_mode", False)
 
-    # Button styling (applies in both themes)
-    button_css = """
+    shared_css = """
+    /* Keep the model settings compact above the example queries. */
+    [data-testid="stSidebar"] .st-key-sidebar_configuration,
+    [data-testid="stSidebar"] .st-key-sidebar_configuration > [data-testid="stVerticalBlock"] {
+        gap: 0.5rem;
+    }
+    [data-testid="stSidebar"] .st-key-sidebar_configuration [data-testid="stAlertContainer"] {
+        padding: 0.5rem 0.75rem;
+    }
+
+    /* Streamlit paints the inner alert surface using its native theme. */
+    [data-testid="stAlertContainer"] {
+        background-color: var(--psap-alert-info) !important;
+    }
+    [data-testid="stAlertContainer"]:has(> [data-testid="stAlertContentSuccess"]) {
+        background-color: var(--psap-alert-success) !important;
+    }
+    [data-testid="stAlertContainer"]:has(> [data-testid="stAlertContentWarning"]) {
+        background-color: var(--psap-alert-warning) !important;
+    }
+    [data-testid="stAlertContainer"]:has(> [data-testid="stAlertContentError"]) {
+        background-color: var(--psap-alert-error) !important;
+    }
+
     /* Style primary buttons (New Conversation) */
     button[kind="primary"] {
         border-radius: 1.5rem;
@@ -196,6 +219,10 @@ def apply_custom_css():
     if dark:
         theme_css = """
         .stApp {
+            --psap-alert-info: #1e2a3d;
+            --psap-alert-success: #142e25;
+            --psap-alert-warning: #342b18;
+            --psap-alert-error: #402329;
             background-color: #0e1117 !important;
             color: #fafafa !important;
         }
@@ -251,6 +278,13 @@ def apply_custom_css():
         /* Root overrides to defeat prefers-color-scheme: dark */
         :root {
             color-scheme: light !important;
+        }
+
+        .stApp {
+            --psap-alert-info: #eaf3ff;
+            --psap-alert-success: #dcf4e7;
+            --psap-alert-warning: #fff4d6;
+            --psap-alert-error: #fde7e9;
         }
 
         .stApp, [data-testid="stAppViewContainer"],
@@ -412,12 +446,6 @@ def apply_custom_css():
             background-color: #f9f9fb !important;
         }
 
-        /* Containers, alerts, info boxes */
-        .stAlert, [data-testid="stAlert"] {
-            background-color: #f0f7ff !important;
-            color: #31333F !important;
-        }
-
         /* Scrollable containers (example queries) */
         [data-testid="stVerticalBlockBorderWrapper"],
         [data-testid="stVerticalBlockBorderWrapper"] > div {
@@ -467,7 +495,7 @@ def apply_custom_css():
         }
         """
 
-    st.markdown(f"<style>{button_css}{theme_css}</style>", unsafe_allow_html=True)
+    st.markdown(f"<style>{shared_css}{theme_css}</style>", unsafe_allow_html=True)
 
 
 def show_login_screen():
@@ -527,6 +555,8 @@ def stream_agent_response(
     model: str | None = None,
     reasoning_effort: str | None = None,
     status_callback=None,
+    *,
+    thinking_level: str | None = None,
 ) -> tuple[str, List[Dict[str, Any]]]:
     """Stream response from the PSAP Agent using the simplified API.
 
@@ -540,6 +570,7 @@ def stream_agent_response(
         model: Optional model override
         reasoning_effort: Optional OpenAI reasoning effort override
         status_callback: Optional callback(content_dict) called on each status event
+        thinking_level: Optional Gemini thinking level override
 
     Returns:
         Tuple of (final_response, all_messages)
@@ -556,6 +587,8 @@ def stream_agent_response(
         request_data["model"] = model
     if reasoning_effort:
         request_data["reasoning_effort"] = reasoning_effort
+    if thinking_level is not None:
+        request_data["thinking_level"] = thinking_level
 
     full_response = ""
     all_messages = []
@@ -757,13 +790,13 @@ def main():
         return
 
     # Sidebar configuration
-    with st.sidebar:
+    with st.sidebar, st.container(key="sidebar_configuration"):
         st.header("Configuration")
         
         # Display logged-in user with Red Hat logo
         if logo_base64:
             st.markdown(
-                f'<div style="background-color: rgba(49, 51, 63, 0.1); border-radius: 0.5rem; padding: 0.75rem; display: flex; align-items: center; gap: 0.5rem;">'
+                f'<div style="background-color: rgba(49, 51, 63, 0.1); border-radius: 0.5rem; padding: 0.5rem 0.75rem; display: flex; align-items: center; gap: 0.5rem;">'
                 f'<img src="data:image/png;base64,{logo_base64}" style="height: 24px;">'
                 f'<strong>{st.session_state.user_email}</strong>'
                 f'</div>',
@@ -778,8 +811,6 @@ def main():
                 del st.session_state[key]
             st.query_params.clear()
             st.rerun()
-        
-        st.divider()
 
         # Get API URL from environment variable (for containers) or use localhost as default
         default_api_url = os.getenv("AGENT_API_URL", "http://localhost:5002")
@@ -798,6 +829,21 @@ def main():
             ),
         )
         selected_model, reasoning_effort = model_options[selected_label]
+        thinking_level = None
+        if selected_model in _GEMINI_THINKING_DEFAULTS:
+            thinking_options = {
+                f"Model default ({_GEMINI_THINKING_DEFAULTS[selected_model]})": None,
+                "Low": "low",
+                "Medium": "medium",
+                "High": "high",
+            }
+            selected_thinking = st.selectbox(
+                "Thinking level",
+                options=list(thinking_options),
+                key=f"thinking_level_{selected_model}",
+                disabled=st.session_state.is_streaming,
+            )
+            thinking_level = thinking_options[selected_thinking]
 
         selected_provider = _provider_for_model(selected_model)
         previous_provider = st.session_state.get("conversation_model_provider")
@@ -873,8 +919,7 @@ def main():
         else:
             st.error("API Status: ❌ Unreachable")
 
-        st.divider()
-        
+    with st.sidebar:
         # Example queries
         st.subheader("💡 Example Queries")
         
@@ -1212,6 +1257,7 @@ def main():
                 api_url=api_url,
                 model=selected_model,
                 reasoning_effort=reasoning_effort,
+                thinking_level=thinking_level,
                 status_callback=_on_status,
             )
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from psap_agent.src.core.exceptions.exceptions import AppException, AppExceptionCode
+from psap_agent.src.schema import GeminiThinkingLevel
 from psap_agent.src.settings import settings
 
 _OPENAI_PREFIX = "openai:"
@@ -126,11 +127,12 @@ def create_chat_model(
     max_output_tokens: int | None = None,
     cached_content: str | None = None,
     reasoning_effort: str | None = None,
+    thinking_level: GeminiThinkingLevel | None = None,
 ) -> BaseChatModel:
     """Create a chat model while preserving each provider's existing behavior.
 
-    ``reasoning_effort`` is used only by the OpenAI provider. The agent API
-    validates the values sent by Streamlit before model construction.
+    The agent API validates OpenAI reasoning effort and Gemini thinking level
+    before model construction.
     """
     provider = get_model_provider(model_name)
     if provider == "openai":
@@ -148,6 +150,8 @@ def create_chat_model(
         )
 
     kwargs: dict = {"model": model_name}
+    if thinking_level is not None:
+        kwargs["thinking_level"] = thinking_level
     if temperature is not None and not normalized_model.startswith(_GEMINI_4_PREFIX):
         kwargs["temperature"] = temperature
     if max_output_tokens is not None:
