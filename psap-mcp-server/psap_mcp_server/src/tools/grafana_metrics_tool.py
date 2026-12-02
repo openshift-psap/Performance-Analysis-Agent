@@ -13,6 +13,8 @@ import pandas as pd
 
 from psap_mcp_server.src.settings import settings
 
+from .profile_utils import format_profile_shorthand, parse_profile
+
 
 # GPU metric mappings for different accelerator types
 # NVIDIA uses DCGM (Data Center GPU Manager) metrics
@@ -62,6 +64,93 @@ _DEFAULT_GPU_METRICS = (
 _SAMPLING_STEP_SECONDS = 60
 
 
+def _resolve_run_window(
+    rows: pd.DataFrame, profile: Optional[str], start: Optional[str], end: Optional[str],
+) -> tuple[pd.DataFrame, Optional[str], Optional[str], Optional[str]]:
+    """Resolve one workload window while preserving explicit timestamp overrides."""
+    selected_profile = None
+    if profile is not None:
+        try:
+            prompt, output = parse_profile(profile)
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("Provide profile as input/output token counts, such as 8k/800.") from exc
+        selected_profile = format_profile_shorthand(prompt, output)
+        rows = rows[(rows["prompt toks"] == prompt) & (rows["output toks"] == output)]
+        if rows.empty:
+            raise ValueError(f"No benchmark rows found for profile {selected_profile} on this deployment.")
+
+    if (start is not None and end is not None) or rows.empty:
+        return rows, selected_profile, start, end
+
+    profile_columns = ["prompt toks", "output toks"]
+    if set(profile_columns).issubset(rows.columns):
+        profiles = rows[profile_columns].dropna().drop_duplicates()
+        if len(profiles) > 1:
+            choices = ", ".join(
+                format_profile_shorthand(int(prompt), int(output))
+                for prompt, output in profiles.itertuples(index=False, name=None)
+            )
+            raise ValueError(f"Deployment has multiple workload profiles: {choices}. Specify a profile or both timestamps.")
+        if len(profiles) == 1:
+            prompt, output = profiles.iloc[0]
+            selected_profile = format_profile_shorthand(int(prompt), int(output))
+
+    time_columns = ["guidellm_start_time_ms", "guidellm_end_time_ms"]
+    windows = rows.reindex(columns=time_columns).apply(pd.to_numeric, errors="coerce").dropna()
+    windows = windows[windows[time_columns[0]] < windows[time_columns[1]]].drop_duplicates()
+    if len(windows) > 1:
+        raise ValueError("Multiple benchmark windows match this deployment and profile. Provide both timestamps.")
+    if len(windows) == 1:
+        start_ms, end_ms = windows.iloc[0]
+        if start is None:
+            start = str(int(start_ms / 1000))
+        if end is None:
+            end = str(int(end_ms / 1000))
+    return rows, selected_profile, start, end
+
+
+def _deduplicate_prometheus_replicas(series: list[dict]) -> list[dict]:
+    """Keep one sample per timestamp and logical series, filling replica gaps."""
+    groups = {}
+    for item in series:
+        labels = item.get("metric", {})
+        replica = labels.get("prometheus_replica", "")
+        key = tuple(sorted((name, value) for name, value in labels.items() if name != "prometheus_replica"))
+        samples = {}
+        for timestamp, value in item.get("values", []):
+            number = float(value)
+            if isfinite(number):
+                samples[timestamp] = number
+        groups.setdefault(key, []).append((replica, samples))
+
+    result = []
+    for labels, replicas in groups.items():
+        # Choose the most complete replica. Break ties by replica label so
+        # overlapping data is independent of Grafana response order.
+        replicas.sort(key=lambda entry: (-len(entry[1]), entry[0]))
+        merged = {}
+        for _, samples in replicas:
+            for timestamp, value in samples.items():
+                merged.setdefault(timestamp, value)
+        result.append({"metric": dict(labels), "values": sorted(merged.items())})
+    return result
+
+
+def _sample_coverage(points: list[dict], start: int, end: int) -> dict:
+    """Check the sampling grid separately for each logical series."""
+    expected = range(start, end + 1, _SAMPLING_STEP_SECONDS)
+    observed = {}
+    for point in points:
+        labels = tuple(sorted(point["labels"].items()))
+        observed.setdefault(labels, set()).add(point["timestamp"])
+    missing = [sum(timestamp not in times for timestamp in expected) for times in observed.values()]
+    return {
+        "series_count": len(observed),
+        "expected_points_per_series": len(expected),
+        "missing_points": sum(missing),
+    }
+
+
 def get_accelerator_type(accelerator: str) -> str:
     """Determine if accelerator is NVIDIA or AMD based on name."""
     accelerator_upper = accelerator.upper() if accelerator else ""
@@ -84,6 +173,7 @@ async def query_grafana_metrics(
     end_time: Optional[str] = None,
     metrics: Optional[List[str]] = None,
     metric_type: Optional[str] = None,
+    profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Query vLLM and GPU metrics from Grafana for a specific benchmark run.
     
@@ -92,8 +182,8 @@ async def query_grafana_metrics(
     TOOL_NAME=query_grafana_metrics
     DISPLAY_NAME=Query Grafana vLLM and GPU Metrics for Benchmark Run
     USECASE=Fetch recorded vLLM inference and GPU hardware metrics from Grafana for specific benchmark runs. Supports NVIDIA (DCGM) and AMD MI300X (ROCm) GPUs.
-    INSTRUCTIONS=Use the benchmark deployment UUID. For KV-cache pressure and queueing query vllm_kv_cache_usage, vllm_requests_running, and vllm_requests_waiting together. Use summaries, units, errors and time ranges; the default window is the whole benchmark.
-    INPUT_DESCRIPTION=deployment_uuid (str, required): Deployment UUID from consolidated_dashboard.csv; start_time/end_time (str, optional): Unix timestamps in seconds (defaults from CSV); metrics (list[str], optional): Exact tool metric keys; metric_type (str, optional): vllm, dcgm (GPU telemetry), or both
+    INSTRUCTIONS=Use the benchmark deployment UUID and workload profile. If the UUID contains multiple workloads, supply the profile or both timestamps. For KV-cache pressure and queueing query vllm_kv_cache_usage, vllm_requests_running, and vllm_requests_waiting together. Check summaries, units, errors and time ranges.
+    INPUT_DESCRIPTION=deployment_uuid (str, required): Deployment UUID from consolidated_dashboard.csv; profile (str, optional): Input/output tokens such as 8k/800; start_time/end_time (str, optional): Unix timestamps in seconds (defaults to the selected profile window); metrics (list[str], optional): Exact tool metric keys; metric_type (str, optional): vllm, dcgm (GPU telemetry), or both
     OUTPUT_DESCRIPTION=Dictionary with vLLM metrics (request rates, latency) and GPU metrics (utilization, memory, temperature, power) - automatically uses correct metric names for NVIDIA or AMD GPUs
     EXAMPLES=query_grafana_metrics(deployment_uuid="94794a83-14a6-4dc0-8dc2-81645a7b05e6", metrics=["vllm_kv_cache_usage", "vllm_requests_running", "vllm_requests_waiting"])
     PREREQUISITES=Grafana API token set in GRAFANA_API_TOKEN environment variable, deployment UUID from performance data, data within retention period (typically 7 days)
@@ -101,6 +191,7 @@ async def query_grafana_metrics(
     
     Args:
         deployment_uuid: Deployment UUID from the benchmark run (from CSV 'uuid' column)
+        profile: Input/output token profile used to select the workload window.
         start_time: Unix timestamp (seconds since epoch) - optional, will use CSV times if not provided
         end_time: Unix timestamp (seconds since epoch) - optional, will use CSV times if not provided
         metrics: List of specific metrics to query. Available metrics:
@@ -160,6 +251,7 @@ async def query_grafana_metrics(
     model_name = None
     version = None
     accelerator = None
+    selected_profile = None
     accelerator_vendor = "nvidia"  # Default
     
     try:
@@ -167,7 +259,10 @@ async def query_grafana_metrics(
         df = load_rhaiis_data()
         
         # Find the run with matching UUID
-        run_data = df[df["uuid"] == deployment_uuid]
+        run_data = df[df["uuid"] == deployment_uuid] if df is not None else pd.DataFrame()
+        run_data, selected_profile, start_time, end_time = _resolve_run_window(
+            run_data, profile, start_time, end_time,
+        )
         if not run_data.empty:
             row = run_data.iloc[0]
             
@@ -175,17 +270,12 @@ async def query_grafana_metrics(
             accelerator = row.get("accelerator", "")
             accelerator_vendor = get_accelerator_type(accelerator)
             
-            start_ms = row.get("guidellm_start_time_ms")
-            end_ms = row.get("guidellm_end_time_ms")
-            if start_time is None and pd.notna(start_ms):
-                start_time = str(int(start_ms / 1000))
-            if end_time is None and pd.notna(end_ms):
-                end_time = str(int(end_ms / 1000))
-            
             # Get TP value (number of GPUs used)
             tp_value = int(row.get("TP")) if pd.notna(row.get("TP")) else None
             model_name = row.get("model")
             version = row.get("version")
+    except ValueError as e:
+        return {"status": "error", "message": str(e), "deployment_uuid": deployment_uuid}
     except Exception as e:
         return {
             "status": "error",
@@ -329,7 +419,7 @@ async def query_grafana_metrics(
                     if data.get("status") == "success" and data.get("data", {}).get("result"):
                         # Analyze GPU activity from utilization metric
                         gpu_activity = {}
-                        for idx, series in enumerate(data["data"]["result"]):
+                        for idx, series in enumerate(_deduplicate_prometheus_replicas(data["data"]["result"])):
                             labels = series.get("metric", {})
                             values = series.get("values", [])
                             gpu_id = labels.get("gpu") or labels.get("GPU") or labels.get("gpu_id") or labels.get("gpu_index")
@@ -404,7 +494,7 @@ async def query_grafana_metrics(
                         # STEP 1: Collect all GPU data and analyze activity
                         gpu_data = {}  # gpu_id -> list of data points
 
-                        for idx, series in enumerate(data["data"]["result"]):
+                        for idx, series in enumerate(_deduplicate_prometheus_replicas(data["data"]["result"])):
                             labels = series.get("metric", {})
                             values = series.get("values", [])
 
@@ -426,13 +516,11 @@ async def query_grafana_metrics(
                                 gpu_id_key = "all"
                             points = gpu_data.setdefault(gpu_id_key, [])
                             for timestamp, value in values:
-                                number = float(value)
-                                if isfinite(number):
-                                    points.append({
-                                        "timestamp": timestamp,
-                                        "value": number,
-                                        "labels": labels,
-                                    })
+                                points.append({
+                                    "timestamp": timestamp,
+                                    "value": value,
+                                    "labels": labels,
+                                })
                         
                         # STEP 2: Use pre-identified active GPUs or fallback to activity-based detection
                         active_gpus = []
@@ -462,39 +550,11 @@ async def query_grafana_metrics(
                             # Collect data only from active GPUs (filter to only those in gpu_data)
                             available_active_gpus = [gpu_id for gpu_id in active_gpus if gpu_id in gpu_data]
                             
-                            for gpu_id in available_active_gpus:
-                                for point in gpu_data[gpu_id]:
-                                    # Track min/max timestamps
-                                    timestamp = point["timestamp"]
-                                    if actual_start_time is None or timestamp < actual_start_time:
-                                        actual_start_time = timestamp
-                                    if actual_end_time is None or timestamp > actual_end_time:
-                                        actual_end_time = timestamp
-                                    
-                                    metric_data.append({
-                                        "timestamp": datetime.fromtimestamp(timestamp).isoformat(),
-                                        "value": point["value"],
-                                        "labels": point["labels"],
-                                    })
-                            
-                            # Update active_gpus to reflect what was actually used
                             active_gpus = available_active_gpus
+                            metric_data = [point for gpu_id in active_gpus for point in gpu_data[gpu_id]]
                         else:
-                            # Non-DCGM metrics or no TP filtering - include all data
-                            for gpu_id, points in gpu_data.items():
-                                for point in points:
-                                    timestamp = point["timestamp"]
-                                    if actual_start_time is None or timestamp < actual_start_time:
-                                        actual_start_time = timestamp
-                                    if actual_end_time is None or timestamp > actual_end_time:
-                                        actual_end_time = timestamp
-                                    
-                                    metric_data.append({
-                                        "timestamp": datetime.fromtimestamp(timestamp).isoformat(),
-                                        "value": point["value"],
-                                        "labels": point["labels"],
-                                    })
-                        
+                            metric_data = [point for points in gpu_data.values() for point in points]
+
                         # Calculate summary statistics
                         if metric_data:
                             values = [point["value"] for point in metric_data]
@@ -522,10 +582,18 @@ async def query_grafana_metrics(
                             errors.append(f"{metric_name}: No usable data points found")
                             continue
                         
+                        metric_start = min(point["timestamp"] for point in metric_data)
+                        metric_end = max(point["timestamp"] for point in metric_data)
+                        actual_start_time = metric_start if actual_start_time is None else min(actual_start_time, metric_start)
+                        actual_end_time = metric_end if actual_end_time is None else max(actual_end_time, metric_end)
                         results[metric_name] = {
                             "summary": summary,
                             "total_points": len(metric_data),
-                            "sample_points": metric_data[:5],
+                            "coverage": _sample_coverage(metric_data, start_unix, end_unix),
+                            "sample_points": [
+                                {**point, "timestamp": datetime.fromtimestamp(point["timestamp"]).isoformat()}
+                                for point in metric_data[:5]
+                            ],
                         }
                         if metric_name in _VLLM_METRIC_UNITS:
                             results[metric_name]["unit"] = _VLLM_METRIC_UNITS[metric_name]
@@ -573,15 +641,8 @@ async def query_grafana_metrics(
     expected_start_iso = datetime.fromtimestamp(int(start_time)).isoformat()
     expected_end_iso = datetime.fromtimestamp(int(end_time)).isoformat()
     
-    # A range query samples on a grid. The last sample need not land exactly
-    # on the requested end time.
-    covers_window = (
-        actual_start_time is not None
-        and actual_end_time is not None
-        and actual_start_time - start_unix < _SAMPLING_STEP_SECONDS
-        and end_unix - actual_end_time < _SAMPLING_STEP_SECONDS
-    )
-    
+    complete = not errors and all(metric["coverage"]["missing_points"] == 0 for metric in results.values())
+
     return {
         "status": "success",
         "deployment_uuid": deployment_uuid,
@@ -590,6 +651,7 @@ async def query_grafana_metrics(
         "cluster": cluster_name,
         "model": model_name,
         "version": version,
+        "profile": selected_profile,
         "sampling_step_seconds": _SAMPLING_STEP_SECONDS,
         "tensor_parallelism": {
             "tp": tp_value,
@@ -610,11 +672,11 @@ async def query_grafana_metrics(
             "note": "Actual time range of data found in Grafana"
         },
         "data_completeness": {
-            "complete": covers_window and not errors,
+            "complete": complete,
             "note": (
-                "Combined samples reach both edges of the requested window within one sampling step."
-                if covers_window else "Combined samples do not cover the requested window."
-            ) + (" Some requested metrics are missing or failed." if errors else "")
+                "Every summarized series covers its requested sampling grid."
+                if complete else "One or more requested metrics or sampling points are missing."
+            ),
         },
         "metrics": results,
         "errors": errors if errors else None,

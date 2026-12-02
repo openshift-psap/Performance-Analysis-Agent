@@ -14,8 +14,11 @@ to find the exact UUIDs and check `grafana_available` and `grafana_note`.
 1. If the required UUID or GuideLLM timestamps are missing, state what is
    missing. A positive availability flag confirms run metadata, and the query
    still needs to check for stored samples.
-2. For one run, call `query_grafana_metrics` with the UUID. For two runs, call
-   `compare_grafana_metrics` once with baseline first and current second.
+2. For one run, call `query_grafana_metrics` with the UUID and `profile`.
+   For two runs, call `compare_grafana_metrics` once with baseline first and
+   current second. Pass `run1_profile` and `run2_profile` even with exact UUIDs
+   because one deployment can run multiple workloads. Use input/output token
+   counts such as `8k/800`.
 
 Use the statistics in the returned `summary` field, plus units, time range, and errors.
 `sample_points` contains only the first few samples. Do not use it to
@@ -37,10 +40,11 @@ use `both`. Pass the exact `metrics` needed to evaluate the hypothesis.
   power, or clock metrics when they address a specific question. Check how the
   tool identified the active GPUs before attributing cluster telemetry to a run.
 - Check coverage and query errors for both runs. Compare the benchmark window
-  by default. Claim behavior at a particular concurrency only when its time
-  interval is independently known and the telemetry was queried for that
-  interval. For an exact subwindow, use `query_grafana_metrics` on each run with
-  the corresponding start and end times in Unix seconds.
+  for the selected workload by default. Claim behavior at a particular
+  concurrency only when its time interval is independently known and the
+  telemetry was queried for that interval. For an exact subwindow, use
+  `query_grafana_metrics` on each run with the corresponding start and end
+  times in Unix seconds.
 - Report observations in their units and explain remaining gaps. A sampled
   maximum near capacity does not establish when or for how long saturation
   occurred. When the question is about saturation or queueing, include the

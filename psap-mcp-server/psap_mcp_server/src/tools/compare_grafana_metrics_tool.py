@@ -30,8 +30,8 @@ async def compare_grafana_metrics(
     TOOL_NAME=compare_grafana_metrics
     DISPLAY_NAME=Compare Grafana Metrics Between Runs
     USECASE=Compare GPU utilization, temperature, power, and vLLM metrics between two different benchmark runs
-    INSTRUCTIONS=Use matched baseline and current deployment UUIDs when known. For queueing/cache pressure, use metric_type='vllm' and metrics=['vllm_kv_cache_usage', 'vllm_requests_running', 'vllm_requests_waiting']. Check coverage and query errors for both runs before drawing conclusions.
-    INPUT_DESCRIPTION=run1_uuid (str, optional): UUID of first run; run2_uuid (str, optional): UUID of second run; run1_model/version/accelerator/profile (str, optional): Details for first run; run2_model/version/accelerator/profile (str, optional): Details for second run; metrics (list, optional): Specific metrics to compare; metric_type (str, optional): Type of metrics ('dcgm', 'vllm', or 'both' - default is 'both')
+    INSTRUCTIONS=Use matched baseline and current deployment UUIDs and pass run1_profile and run2_profile for the workload being compared. For queueing/cache pressure, use metric_type='vllm' and metrics=['vllm_kv_cache_usage', 'vllm_requests_running', 'vllm_requests_waiting']. Check coverage and query errors for both runs before drawing conclusions.
+    INPUT_DESCRIPTION=run1_uuid/run2_uuid (str, optional): Deployment UUIDs; run1_profile/run2_profile (str, optional): Input/output workload such as 8k/800, including when UUIDs are supplied; run1_model/version/accelerator and run2_model/version/accelerator (str, optional): Configuration when UUID is unknown; metrics (list, optional): Specific metrics to compare; metric_type (str, optional): 'dcgm', 'vllm', or 'both'
     OUTPUT_DESCRIPTION=Dictionary with comparison of metrics between the two runs, including differences and percentage changes
     
     Args:
@@ -40,11 +40,11 @@ async def compare_grafana_metrics(
         run1_model: Model name for first run (if UUID not provided)
         run1_version: Version for first run (if UUID not provided)
         run1_accelerator: Accelerator for first run (if UUID not provided)
-        run1_profile: Profile for first run (if UUID not provided)
+        run1_profile: Workload profile for the first run, with or without its UUID.
         run2_model: Model name for second run (if UUID not provided)
         run2_version: Version for second run (if UUID not provided)
         run2_accelerator: Accelerator for second run (if UUID not provided)
-        run2_profile: Profile for second run (if UUID not provided)
+        run2_profile: Workload profile for the second run, with or without its UUID.
         metrics: List of specific metrics to compare (optional)
         metric_type: Type of metrics to compare - 'dcgm' for GPU metrics only, 'vllm' for vLLM metrics only, 'both' for all metrics (default: 'both')
         
@@ -126,8 +126,12 @@ async def compare_grafana_metrics(
         
         # Query Grafana metrics for both runs
         run1_data, run2_data = await asyncio.gather(
-            query_grafana_metrics(deployment_uuid=run1_uuid, metrics=metrics, metric_type=metric_type),
-            query_grafana_metrics(deployment_uuid=run2_uuid, metrics=metrics, metric_type=metric_type),
+            query_grafana_metrics(
+                deployment_uuid=run1_uuid, metrics=metrics, metric_type=metric_type, profile=run1_profile,
+            ),
+            query_grafana_metrics(
+                deployment_uuid=run2_uuid, metrics=metrics, metric_type=metric_type, profile=run2_profile,
+            ),
         )
         
         if run1_data.get('status') != 'success':
@@ -168,6 +172,7 @@ async def compare_grafana_metrics(
             metric_comparison = {
                 "run1": run1_summary,
                 "run2": run2_summary,
+                "coverage": {"run1": run1_metric.get("coverage"), "run2": run2_metric.get("coverage")},
                 "differences": {}
             }
             if "unit" in run1_metric:
@@ -214,6 +219,7 @@ async def compare_grafana_metrics(
                 "uuid": run1_uuid,
                 "model": run1_data.get('model'),
                 "version": run1_data.get('version'),
+                "profile": run1_data.get('profile'),
                 "cluster": run1_data.get('cluster'),
                 "time_range": run1_data.get('time_range_expected'),
                 "time_range_actual": run1_data.get('time_range_actual'),
@@ -224,6 +230,7 @@ async def compare_grafana_metrics(
                 "uuid": run2_uuid,
                 "model": run2_data.get('model'),
                 "version": run2_data.get('version'),
+                "profile": run2_data.get('profile'),
                 "cluster": run2_data.get('cluster'),
                 "time_range": run2_data.get('time_range_expected'),
                 "time_range_actual": run2_data.get('time_range_actual'),
