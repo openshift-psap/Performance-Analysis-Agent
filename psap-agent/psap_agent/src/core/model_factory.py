@@ -138,7 +138,7 @@ def create_chat_model(
     if provider == "claude":
         return _create_claude_model(model_name)
 
-    from langchain_google_genai import ChatGoogleGenerativeAI
+    from psap_agent.src.core.gemini_stream_retry import RetryingGeminiChatModel
 
     normalized_model = model_name.strip().lower()
     if cached_content and not supports_explicit_gemini_cache(model_name):
@@ -158,4 +158,4 @@ def create_chat_model(
         )
     if cached_content:
         kwargs["model_kwargs"] = {"cached_content": cached_content}
-    return ChatGoogleGenerativeAI(**kwargs)
+    return RetryingGeminiChatModel(**kwargs)

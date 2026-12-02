@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 from psap_agent.src.core import manager
+from psap_agent.src.core.gemini_stream_retry import GeminiModelUnavailableError
 from psap_agent.src.schema import ChatMessage
 
 TRACE_ID = "0123456789abcdef0123456789abcdef"
@@ -127,9 +128,9 @@ def test_root_output_updates_observation_and_trace():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("failure", ["agent_error", "model_unavailable", None])
 async def test_stream_response_records_root_output_on_success_and_failure(
-    monkeypatch, fails
+    monkeypatch, failure
 ):
     observation = MagicMock()
     observation_context = MagicMock()
@@ -143,8 +144,12 @@ async def test_stream_response_records_root_output_on_success_and_failure(
 
     class FakeAgent:
         async def astream(self, **_kwargs):
-            if fails:
+            if failure == "agent_error":
                 raise RuntimeError("simulated graph failure")
+            if failure == "model_unavailable":
+                raise GeminiModelUnavailableError(
+                    model="gemini-4-argon", status_code=503, attempts=3, partial_output=False
+                )
             yield (
                 "updates",
                 {"agent": {"messages": [manager.AIMessage(content="Final answer")]}},
@@ -194,13 +199,30 @@ async def test_stream_response_records_root_output_on_success_and_failure(
     )
     callback_binding.assert_called_once()
     observation_context.__exit__.assert_called_once_with(None, None, None)
-    if fails:
+    if failure == "agent_error":
         assert events[-1]["type"] == "error"
         observation.update.assert_any_call(
             output={"error": "Internal server error", "error_type": "agent_error"}
         )
         observation.update.assert_any_call(
             level="ERROR", status_message="simulated graph failure"
+        )
+    elif failure == "model_unavailable":
+        content = {
+            "message": "Gemini is temporarily unavailable. Please try again.",
+            "recoverable": True,
+            "error_type": "model_unavailable",
+            "provider": "gemini",
+            "model": "gemini-4-argon",
+            "status_code": 503,
+            "attempts": 3,
+            "partial_output": False,
+        }
+        assert events[-1] == {"type": "error", "content": content}
+        observation.update.assert_any_call(output=content)
+        observation.update_trace.assert_any_call(output=content)
+        observation.update.assert_any_call(
+            level="ERROR", status_message="Gemini HTTP 503 after 3 attempt(s)"
         )
     else:
         assert events[-1]["content"]["content"] == "Final answer"

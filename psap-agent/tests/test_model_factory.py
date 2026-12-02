@@ -5,7 +5,7 @@ from types import ModuleType
 
 import pytest
 
-from psap_agent.src.core import model_factory
+from psap_agent.src.core import gemini_stream_retry, model_factory
 from psap_agent.src.core.exceptions.exceptions import AppException
 
 
@@ -110,9 +110,9 @@ def test_gemini_4_omits_temperature(monkeypatch, model_id, expected_output_token
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
-    fake_module = ModuleType("langchain_google_genai")
-    fake_module.ChatGoogleGenerativeAI = FakeChatGoogleGenerativeAI
-    monkeypatch.setitem(sys.modules, "langchain_google_genai", fake_module)
+    monkeypatch.setattr(
+        gemini_stream_retry, "RetryingGeminiChatModel", FakeChatGoogleGenerativeAI
+    )
 
     model = model_factory.create_chat_model(
         model_id, temperature=0.0, max_output_tokens=16384

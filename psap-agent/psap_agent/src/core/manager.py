@@ -30,6 +30,7 @@ from psap_agent.src.core.agent_utils import (
     remove_tool_calls,
 )
 from psap_agent.src.core.evaluator import evaluate_response
+from psap_agent.src.core.gemini_stream_retry import GeminiModelUnavailableError
 from psap_agent.src.core.reflection import run_critic
 from psap_agent.src.core.response_timeout import get_agent_response_timeout_seconds
 from psap_agent.src.core.storage import register_thread
@@ -656,6 +657,25 @@ class AgentManager:
 
                 asyncio.create_task(_post_process())
 
+            except GeminiModelUnavailableError as e:
+                trace_failed = True
+                error_content = e.as_event_content()
+                _record_langfuse_root_output(root_observation, error_content)
+                if root_observation is not None:
+                    try:
+                        root_observation.update(
+                            level="ERROR",
+                            status_message=f"Gemini HTTP {e.status_code} after {e.attempts} attempt(s)",
+                        )
+                    except Exception as trace_error:
+                        app_logger.warning(
+                            f"Could not mark Langfuse root observation as failed: {trace_error}"
+                        )
+                app_logger.warning(
+                    f"Gemini stream failed with HTTP {e.status_code} after "
+                    f"{e.attempts} attempt(s), partial_output={e.partial_output}"
+                )
+                yield {"type": "error", "content": error_content}
             except Exception as e:
                 trace_failed = True
                 _record_langfuse_root_output(
