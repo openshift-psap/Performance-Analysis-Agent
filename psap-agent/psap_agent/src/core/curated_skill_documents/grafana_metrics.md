@@ -36,6 +36,13 @@ use `both`. Pass the exact `metrics` needed to evaluate the hypothesis.
   and sampled maximum of KV-cache use and waiting requests. The cache gauge
   is a fraction (0.96 means 96%); running requests describe scheduler occupancy
   and do not measure per-step batch size.
+- When testing whether queueing or cache pressure contributed to a regression,
+  add `vllm_queue_time_avg` and `vllm_preemptions`. Compare the observed
+  preemption counter increase and check the sampling coverage before interpreting zero.
+- To locate a slowdown, request `vllm_prefill_time_avg` and `vllm_decode_time_avg`
+  alongside `vllm_ttft_avg` or `vllm_tpot_avg` as appropriate. The latency
+  summaries describe sampled rolling request averages within the selected
+  window. Their percentiles describe those averages, not request-level tail latency.
 - For a GPU utilization hypothesis, start with `gpu_utilization`. Add memory,
   power, or clock metrics when they address a specific question. Check how the
   tool identified the active GPUs before attributing cluster telemetry to a run.

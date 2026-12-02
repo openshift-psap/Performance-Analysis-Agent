@@ -55,14 +55,17 @@ def _parse_profile_tokens(profile: str):
         return None, None
 
 
-async def _get_gpu_power_from_grafana(deployment_uuid: str) -> Optional[float]:
-    """Query Grafana for average GPU power (watts) for a benchmark run.
+async def _get_gpu_power_from_grafana(
+    deployment_uuid: str, profile: Optional[str] = None,
+) -> Optional[float]:
+    """Query Grafana for average GPU power (watts) for a workload window.
 
     Returns average power per GPU in watts, or None if unavailable.
     """
     try:
         result = await query_grafana_metrics(
             deployment_uuid=deployment_uuid,
+            profile=profile,
             metrics=["gpu_power_usage"],
         )
         if result.get("status") != "success":
@@ -181,41 +184,45 @@ async def calculate_energy_efficiency(
             concurrency_col = None
 
         energy_results = []
-        groups = list(filtered_df.groupby(["model", "accelerator", "TP"]))
+        columns = ["model", "accelerator", "TP", "version", "prompt toks", "output toks", "uuid"]
+        group_columns = [column for column in columns if column in filtered_df.columns]
+        valid_configs = filtered_df.dropna(subset=["model", "accelerator", "TP"])
+        groups = [group for _, group in valid_configs.groupby(group_columns, dropna=False)]
         grafana_slots = asyncio.Semaphore(4)
         power_tasks = {}
 
-        async def get_power(uuid: str) -> Optional[float]:
-            if uuid not in power_tasks:
+        async def group_power(row, workload: Optional[str]) -> tuple[Optional[float], Optional[str]]:
+            uuid_value = row.get("uuid")
+            if pd.isna(uuid_value) or not str(uuid_value).strip():
+                return None, None
+            uuid = str(uuid_value)
+            key = (uuid, workload)
+            if key not in power_tasks:
                 async def query():
                     async with grafana_slots:
-                        return await _get_gpu_power_from_grafana(uuid)
-                power_tasks[uuid] = asyncio.create_task(query())
-            return await power_tasks[uuid]
+                        return await _get_gpu_power_from_grafana(uuid, workload)
+                power_tasks[key] = asyncio.create_task(query())
+            power = await power_tasks[key]
+            return power, uuid if power is not None else None
 
-        async def group_power(group):
-            if "uuid" in group.columns:
-                for uuid_candidate in group["uuid"].dropna().unique():
-                    uuid = str(uuid_candidate)
-                    measured = await get_power(uuid)
-                    if measured is not None:
-                        return measured, uuid
-            return None, None
+        def workload_profile(row) -> Optional[str]:
+            prompt, output = row.get("prompt toks"), row.get("output toks")
+            return f"{int(prompt)}/{int(output)}" if pd.notna(prompt) and pd.notna(output) else None
+
+        configurations = [
+            (group, group.iloc[0], workload_profile(group.iloc[0])) for group in groups
+        ]
 
         power_results = await asyncio.gather(
-            *(group_power(group) for _, group in groups)
+            *(group_power(row, workload) for _, row, workload in configurations)
         )
 
-        for ((grp_model, grp_acc, grp_tp), group), (power_watts, uuid_used) in zip(
-            groups, power_results
+        for (group, row, grp_profile), (power_watts, uuid_used) in zip(
+            configurations, power_results
         ):
-            gpu_count = int(grp_tp)
-            grp_version = group["version"].iloc[0] if "version" in group.columns else ""
-
-            # Build profile string for output
-            prompt_toks = int(group["prompt toks"].iloc[0]) if "prompt toks" in group.columns and pd.notna(group["prompt toks"].iloc[0]) else None
-            output_toks = int(group["output toks"].iloc[0]) if "output toks" in group.columns and pd.notna(group["output toks"].iloc[0]) else None
-            grp_profile = f"{prompt_toks}/{output_toks}" if prompt_toks and output_toks else None
+            grp_model, grp_acc = row["model"], row["accelerator"]
+            gpu_count = int(row["TP"])
+            grp_version = str(row["version"]) if pd.notna(row.get("version")) else ""
 
             # Count concurrency levels and compute runtime
             if concurrency_col:
@@ -227,8 +234,6 @@ async def calculate_energy_efficiency(
             runtime_minutes = runtime_seconds / 60
             runtime_hours = runtime_seconds / 3600
 
-            # --- Fetch GPU power from Grafana ---
-            # Pick a representative UUID from the group (first non-null)
             power_source = "grafana" if power_watts is not None else "fallback_estimate"
 
             if power_watts is None:

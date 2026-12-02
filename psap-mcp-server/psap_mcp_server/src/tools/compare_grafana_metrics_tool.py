@@ -177,9 +177,15 @@ async def compare_grafana_metrics(
             }
             if "unit" in run1_metric:
                 metric_comparison["unit"] = run1_metric["unit"]
+            if "summary_basis" in run1_metric or "summary_basis" in run2_metric:
+                metric_comparison["summary_basis"] = {
+                    "run1": run1_metric.get("summary_basis"),
+                    "run2": run2_metric.get("summary_basis"),
+                }
+            precision = 6 if run1_metric.get("unit") == "seconds" else 2
             
             # Calculate differences for numerical values
-            for stat_key in ['avg', 'min', 'max', 'p50', 'p95', 'p99']:
+            for stat_key in ['avg', 'min', 'max', 'p50', 'p95', 'p99', 'total_increase']:
                 if stat_key in run1_summary and stat_key in run2_summary:
                     val1 = run1_summary[stat_key]
                     val2 = run2_summary[stat_key]
@@ -189,7 +195,7 @@ async def compare_grafana_metrics(
                         pct_change = ((val2 - val1) / val1 * 100) if val1 != 0 else None
                         
                         metric_comparison['differences'][stat_key] = {
-                            "absolute_difference": round(diff, 2),
+                            "absolute_difference": round(diff, precision),
                             "percentage_change": round(pct_change, 2) if pct_change is not None else None,
                             "direction": "increased" if diff > 0 else "decreased" if diff < 0 else "no change"
                         }

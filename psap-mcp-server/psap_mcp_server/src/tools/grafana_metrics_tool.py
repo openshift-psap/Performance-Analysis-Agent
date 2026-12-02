@@ -57,6 +57,21 @@ _VLLM_METRIC_UNITS = {
     "vllm_tpot_avg": "seconds",
     "vllm_e2e_latency_avg": "seconds",
 }
+_DEFAULT_VLLM_METRICS = tuple(_VLLM_METRIC_UNITS)
+_VLLM_METRIC_UNITS.update({
+    "vllm_queue_time_avg": "seconds",
+    "vllm_prefill_time_avg": "seconds",
+    "vllm_decode_time_avg": "seconds",
+    "vllm_preemptions": "preemptions",
+})
+_VLLM_LATENCY_HISTOGRAMS = {
+    "vllm_ttft_avg": "time_to_first_token_seconds",
+    "vllm_tpot_avg": "request_time_per_output_token_seconds",
+    "vllm_e2e_latency_avg": "e2e_request_latency_seconds",
+    "vllm_queue_time_avg": "request_queue_time_seconds",
+    "vllm_prefill_time_avg": "request_prefill_time_seconds",
+    "vllm_decode_time_avg": "request_decode_time_seconds",
+}
 _DEFAULT_GPU_METRICS = (
     "gpu_utilization", "gpu_memory_used", "gpu_memory_free",
     "gpu_temperature", "gpu_power_usage",
@@ -151,6 +166,22 @@ def _sample_coverage(points: list[dict], start: int, end: int) -> dict:
     }
 
 
+def _histogram_average(histogram: str, selector: str, lookback: int) -> str:
+    window = f"{{{selector}}}[{lookback}s]"
+    return f"rate(vllm:{histogram}_sum{window}) / rate(vllm:{histogram}_count{window})"
+
+
+def _counter_increase(series: list[dict]) -> Optional[float]:
+    """Sum observed increases across logical series after replica deduplication."""
+    if any(len(item["values"]) < 2 for item in series):
+        return None
+    return sum(
+        after - before if after >= before else after
+        for item in series
+        for (_, before), (_, after) in zip(item["values"], item["values"][1:])
+    )
+
+
 def get_accelerator_type(accelerator: str) -> str:
     """Determine if accelerator is NVIDIA or AMD based on name."""
     accelerator_upper = accelerator.upper() if accelerator else ""
@@ -204,6 +235,10 @@ async def query_grafana_metrics(
             - "vllm_ttft_avg": Average Time to First Token (seconds)
             - "vllm_tpot_avg": Average Time Per Output Token (seconds)
             - "vllm_e2e_latency_avg": Average End-to-End Latency (seconds)
+            - "vllm_queue_time_avg": Average time requests spend waiting (seconds)
+            - "vllm_prefill_time_avg": Average request prefill time (seconds)
+            - "vllm_decode_time_avg": Average request decode time (seconds)
+            - "vllm_preemptions": Observed counter increase over the sampled time range
             
             **GPU Metrics (works for both NVIDIA and AMD):**
             - "gpu_utilization": GPU utilization percentage (0-100%)
@@ -305,7 +340,7 @@ async def query_grafana_metrics(
     
     # Resolve the requested metric group before making any Grafana calls.
     if not metrics or "all" in metrics:
-        metrics = [*_VLLM_METRIC_UNITS, *_DEFAULT_GPU_METRICS]
+        metrics = [*_DEFAULT_VLLM_METRICS, *_DEFAULT_GPU_METRICS]
         if accelerator_vendor == "amd":
             metrics.extend([
                 "gpu_memory_temperature",
@@ -359,6 +394,15 @@ async def query_grafana_metrics(
     
     # Define Prometheus queries for each metric
     # vLLM metrics use deployment_uuid, DCGM metrics use cluster
+    deployment_selector = f'deployment_uuid="{deployment_uuid}"'
+    latency_lookback = min(300, end_unix - start_unix)
+    latency_queries = {
+        key: _histogram_average(histogram, deployment_selector, latency_lookback)
+        for key, histogram in _VLLM_LATENCY_HISTOGRAMS.items()
+    }
+    # Prefer the per-request histogram. Keep support for old exporters.
+    legacy_tpot = _histogram_average("time_per_output_token_seconds", deployment_selector, latency_lookback)
+    latency_queries["vllm_tpot_avg"] = f'({latency_queries["vllm_tpot_avg"]}) or ({legacy_tpot})'
     metric_queries = {
         # vLLM metrics
         "vllm_request_rate": f'rate(vllm:request_success_total{{deployment_uuid="{deployment_uuid}"}}[5m])',
@@ -366,10 +410,8 @@ async def query_grafana_metrics(
         "vllm_kv_cache_usage": f'vllm:kv_cache_usage_perc{{deployment_uuid="{deployment_uuid}"}}',
         "vllm_requests_running": f'vllm:num_requests_running{{deployment_uuid="{deployment_uuid}"}}',
         "vllm_requests_waiting": f'vllm:num_requests_waiting{{deployment_uuid="{deployment_uuid}"}}',
-        # For histograms, query the average by dividing sum by count
-        "vllm_ttft_avg": f'rate(vllm:time_to_first_token_seconds_sum{{deployment_uuid="{deployment_uuid}"}}[5m]) / rate(vllm:time_to_first_token_seconds_count{{deployment_uuid="{deployment_uuid}"}}[5m])',
-        "vllm_tpot_avg": f'rate(vllm:time_per_output_token_seconds_sum{{deployment_uuid="{deployment_uuid}"}}[5m]) / rate(vllm:time_per_output_token_seconds_count{{deployment_uuid="{deployment_uuid}"}}[5m])',
-        "vllm_e2e_latency_avg": f'rate(vllm:e2e_request_latency_seconds_sum{{deployment_uuid="{deployment_uuid}"}}[5m]) / rate(vllm:e2e_request_latency_seconds_count{{deployment_uuid="{deployment_uuid}"}}[5m])',
+        "vllm_preemptions": f'vllm:num_preemptions_total{{{deployment_selector}}}',
+        **latency_queries,
     }
     
     # Add GPU queries if cluster was found - use correct metrics based on GPU vendor
@@ -461,6 +503,8 @@ async def query_grafana_metrics(
                 continue
             
             query = metric_queries[metric_name]
+            is_latency = metric_name in latency_queries
+            query_start = start_unix + latency_lookback if is_latency else start_unix
             
             try:
                 # Query Prometheus via Grafana datasource proxy API
@@ -472,7 +516,7 @@ async def query_grafana_metrics(
                 # For typical benchmark runs (1-2 hours), use 1 minute resolution
                 params = {
                     "query": query,
-                    "start": start_unix,
+                    "start": query_start,
                     "end": end_unix,
                     "step": str(_SAMPLING_STEP_SECONDS),
                 }
@@ -494,7 +538,8 @@ async def query_grafana_metrics(
                         # STEP 1: Collect all GPU data and analyze activity
                         gpu_data = {}  # gpu_id -> list of data points
 
-                        for idx, series in enumerate(_deduplicate_prometheus_replicas(data["data"]["result"])):
+                        logical_series = _deduplicate_prometheus_replicas(data["data"]["result"])
+                        for idx, series in enumerate(logical_series):
                             labels = series.get("metric", {})
                             values = series.get("values", [])
 
@@ -556,18 +601,28 @@ async def query_grafana_metrics(
                             metric_data = [point for points in gpu_data.values() for point in points]
 
                         # Calculate summary statistics
-                        if metric_data:
+                        if not metric_data:
+                            errors.append(f"{metric_name}: No usable data points found")
+                            continue
+                        if metric_name == "vllm_preemptions":
+                            increase = _counter_increase(logical_series)
+                            if increase is None:
+                                errors.append(f"{metric_name}: At least two counter samples per series are required")
+                                continue
+                            summary = {"total_increase": int(increase), "data_points": len(metric_data)}
+                        else:
                             values = [point["value"] for point in metric_data]
                             values.sort()
                             n = len(values)
+                            precision = 6 if is_latency else 2
                             
                             summary = {
-                                "min": round(min(values), 2),
-                                "max": round(max(values), 2),
-                                "avg": round(sum(values) / n, 2),
-                                "p50": round(values[int(n * 0.5)], 2),
-                                "p95": round(values[int(n * 0.95)], 2),
-                                "p99": round(values[int(n * 0.99)], 2) if n >= 100 else round(values[-1], 2),
+                                "min": round(min(values), precision),
+                                "max": round(max(values), precision),
+                                "avg": round(sum(values) / n, precision),
+                                "p50": round(values[int(n * 0.5)], precision),
+                                "p95": round(values[int(n * 0.95)], precision),
+                                "p99": round(values[int(n * 0.99)] if n >= 100 else values[-1], precision),
                                 "data_points": n,
                             }
                             
@@ -578,10 +633,6 @@ async def query_grafana_metrics(
                                 # Indicate if GPUs were identified from utilization or from this metric
                                 source = "identified from GPU utilization" if identified_active_gpus is not None else "filtered by activity"
                                 summary["gpu_note"] = f"Statistics from GPU(s): {gpu_list} (TP={tp_value}, {source})" if tp_value else f"Statistics from GPU(s): {gpu_list}"
-                        else:
-                            errors.append(f"{metric_name}: No usable data points found")
-                            continue
-                        
                         metric_start = min(point["timestamp"] for point in metric_data)
                         metric_end = max(point["timestamp"] for point in metric_data)
                         actual_start_time = metric_start if actual_start_time is None else min(actual_start_time, metric_start)
@@ -589,7 +640,7 @@ async def query_grafana_metrics(
                         results[metric_name] = {
                             "summary": summary,
                             "total_points": len(metric_data),
-                            "coverage": _sample_coverage(metric_data, start_unix, end_unix),
+                            "coverage": _sample_coverage(metric_data, query_start, end_unix),
                             "sample_points": [
                                 {**point, "timestamp": datetime.fromtimestamp(point["timestamp"]).isoformat()}
                                 for point in metric_data[:5]
@@ -597,6 +648,10 @@ async def query_grafana_metrics(
                         }
                         if metric_name in _VLLM_METRIC_UNITS:
                             results[metric_name]["unit"] = _VLLM_METRIC_UNITS[metric_name]
+                        if is_latency:
+                            results[metric_name]["summary_basis"] = f"Sampled {latency_lookback}-second rolling request averages within the selected window."
+                        elif metric_name == "vllm_preemptions":
+                            results[metric_name]["summary_basis"] = "Observed counter increase from first to last sample per series, accounting for visible resets."
                     else:
                         errors.append(f"{metric_name}: No data found")
                 else:
