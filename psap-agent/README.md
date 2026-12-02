@@ -127,6 +127,10 @@ OpenAI model with `"model": "openai:<model-id>"` and may send
 `"reasoning_effort": "xhigh"` or another supported value. The same model
 format also works for `CRITIC_MODEL` and `LLM_JUDGE_MODEL`.
 
+Gemini 4 Argon and Neon have a **Thinking level** selector in Streamlit. API
+clients can set `"thinking_level": "low"`, `"medium"`, or `"high"` on
+`POST /v1/stream`. Omit the field to use Google's model default.
+
 ## Local Development
 
 ```bash

@@ -12,6 +12,7 @@ from psap_agent.src.schema import (
     ToolCall,
     UserInput,
 )
+from psap_agent.src.settings import settings
 
 
 class TestUserInput:
@@ -65,6 +66,14 @@ class TestStreamRequest:
     def test_stream_request_rejects_unsupported_reasoning_effort(self):
         with pytest.raises(ValidationError):
             StreamRequest(message="Hello world", reasoning_effort="extra-high")
+
+    def test_thinking_level_uses_effective_model(self, monkeypatch):
+        monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-4-neon")
+        assert StreamRequest(message="Analyze", thinking_level="high").thinking_level == "high"
+        with pytest.raises(ValidationError, match="available for Gemini 4 Argon and Neon"):
+            StreamRequest(message="Analyze", model="openai:gpt-6-luna", thinking_level="high")
+        with pytest.raises(ValidationError):
+            StreamRequest(message="Analyze", model="gemini-4-neon", thinking_level="xhigh")
 
 
 class TestToolCall:

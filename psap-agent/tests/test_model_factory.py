@@ -4,8 +4,9 @@ import sys
 from types import ModuleType
 
 import pytest
+from langchain_core.messages import HumanMessage
 
-from psap_agent.src.core import model_factory
+from psap_agent.src.core import gemini_stream_retry, model_factory
 from psap_agent.src.core.exceptions.exceptions import AppException
 
 
@@ -110,9 +111,9 @@ def test_gemini_4_omits_temperature(monkeypatch, model_id, expected_output_token
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
-    fake_module = ModuleType("langchain_google_genai")
-    fake_module.ChatGoogleGenerativeAI = FakeChatGoogleGenerativeAI
-    monkeypatch.setitem(sys.modules, "langchain_google_genai", fake_module)
+    monkeypatch.setattr(
+        gemini_stream_retry, "RetryingGeminiChatModel", FakeChatGoogleGenerativeAI
+    )
 
     model = model_factory.create_chat_model(
         model_id, temperature=0.0, max_output_tokens=16384
@@ -129,3 +130,16 @@ def test_gemini_4_argon_rejects_explicit_cached_content():
         model_factory.create_chat_model(
             "gemini-4-argon", cached_content="cached-content-id"
         )
+
+
+@pytest.mark.parametrize("model_id", ["gemini-4-argon", "gemini-4-neon"])
+@pytest.mark.parametrize("thinking_level", [None, "low", "medium", "high"])
+def test_gemini_thinking_level_reaches_sdk(monkeypatch, model_id, thinking_level):
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    model = model_factory.create_chat_model(model_id, thinking_level=thinking_level)
+    config = model._prepare_request([HumanMessage(content="Analyze")])["config"]
+
+    if thinking_level is None:
+        assert config.thinking_config is None
+    else:
+        assert config.thinking_config.thinking_level.value == thinking_level.upper()

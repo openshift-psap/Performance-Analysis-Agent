@@ -3,12 +3,35 @@
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 APP_PATH = Path(__file__).parents[1] / "examples" / "streamlit_app.py"
 SPEC = importlib.util.spec_from_file_location("streamlit_app_under_test", APP_PATH)
 assert SPEC is not None and SPEC.loader is not None
 streamlit_app = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(streamlit_app)
+
+
+@pytest.mark.parametrize("thinking_level", [None, "medium"])
+def test_streamlit_sends_only_explicit_gemini_thinking_levels(monkeypatch, thinking_level):
+    response = Mock()
+    response.iter_lines.return_value = ["[DONE]"]
+    post = Mock(return_value=response)
+    monkeypatch.setattr(streamlit_app.requests, "post", post)
+
+    streamlit_app.stream_agent_response(
+        "Analyze", "thread", "session", "user", model="gemini-4-neon",
+        thinking_level=thinking_level,
+    )
+
+    payload = post.call_args.kwargs["json"]
+    assert payload["model"] == "gemini-4-neon"
+    if thinking_level is None:
+        assert "thinking_level" not in payload
+    else:
+        assert payload["thinking_level"] == thinking_level
 
 
 def test_provider_for_model_recognizes_openai_gemini_and_claude():
