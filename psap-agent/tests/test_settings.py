@@ -29,6 +29,7 @@ class TestSettings:
         assert settings.CRITIC_MODEL == "gemini-4-argon"
         assert settings.AGENT_RESPONSE_TIMEOUT_SECONDS == 600
         assert settings.AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS == 900
+        assert settings.AGENT_NEON_RESPONSE_TIMEOUT_SECONDS == 900
         assert settings.OPENAI_API_KEY is None
         assert settings.OPENAI_MODEL is None
         assert settings.mem0_disabled_user_ids == frozenset({"forge-rhaiis"})

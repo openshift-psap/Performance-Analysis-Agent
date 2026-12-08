@@ -524,9 +524,10 @@ Applied via `.with_config(recursion_limit=_RECURSION_LIMIT)` on every agent inst
 ```python
 AGENT_RESPONSE_TIMEOUT_SECONDS = 600  # default per-pass timeout via env var
 AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS = 900  # minimum for Gemini 4 Argon
+AGENT_NEON_RESPONSE_TIMEOUT_SECONDS = 900   # minimum for Gemini 4 Neon
 ```
 
-Each agent pass (initial run or revision) is wrapped in `asyncio.timeout()`. The selected Gemini 4 Argon model gets at least 900 seconds; other models use `AGENT_RESPONSE_TIMEOUT_SECONDS`. A larger configured general timeout is preserved. If a pass exceeds its effective timeout, it is aborted; for revision passes, the previous response is used as a fallback.
+Each initial pass and revision uses `asyncio.timeout()`. Gemini 4 Argon and Neon each get a configurable 900-second minimum by default. Other models use `AGENT_RESPONSE_TIMEOUT_SECONDS`, and a larger configured general timeout takes precedence for every model. If a revision times out, the agent uses the previous response.
 
 ### 3. Tool-Call Loop Detection
 
@@ -565,8 +566,9 @@ All settings are in `psap_agent/src/settings.py` and can be overridden via envir
 | `CRITIC_MODEL` | `gemini-4-argon` | Model used for the inline critic (blocks response delivery); OpenAI models use `openai:<model-id>`. Argon uses implicit caching only. |
 | `LLM_JUDGE_MODEL` | `gemini-3.8-flash` | Model used for post-hoc judge and skill extraction; OpenAI models use `openai:<model-id>` |
 | `MAX_REFLECTION_ITERATIONS` | `2` | Max revision loops before delivering response |
-| `AGENT_RESPONSE_TIMEOUT_SECONDS` | `600` | Timeout per agent pass for non-Argon models (seconds) |
+| `AGENT_RESPONSE_TIMEOUT_SECONDS` | `600` | General timeout per agent pass (seconds) |
 | `AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS` | `900` | Minimum timeout per agent pass when the selected model is Gemini 4 Argon (seconds) |
+| `AGENT_NEON_RESPONSE_TIMEOUT_SECONDS` | `900` | Minimum timeout per agent pass when the selected model is Gemini 4 Neon (seconds) |
 | `MEM0_QDRANT_PATH` | `/app/qdrant_data` | Qdrant storage path inside container |
 | `SKILL_GENERATION_THRESHOLD` | `5` | Min tool calls to trigger skill extraction |
 

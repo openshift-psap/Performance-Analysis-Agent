@@ -28,6 +28,8 @@ spec:
           value: "600"
         - name: AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS
           value: "900"
+        - name: AGENT_NEON_RESPONSE_TIMEOUT_SECONDS
+          value: "900"
         resources:
           requests:
             memory: "512Mi"
