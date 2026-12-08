@@ -294,6 +294,7 @@ class AgentManager:
                     request.model or settings.GEMINI_MODEL,
                     settings.AGENT_RESPONSE_TIMEOUT_SECONDS,
                     settings.AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS,
+                    settings.AGENT_NEON_RESPONSE_TIMEOUT_SECONDS,
                 )
                 _MAX_DUPLICATE_TOOL_CALLS = 3
 

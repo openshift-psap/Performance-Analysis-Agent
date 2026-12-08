@@ -28,7 +28,10 @@ AI_TRANSPARENCY_NOTICE = (
 )
 _AGENT_STREAM_READ_TIMEOUT_CUSHION_SECONDS = 60
 _DEFAULT_AGENT_RESPONSE_TIMEOUT_SECONDS = 600
-_DEFAULT_ARGON_AGENT_RESPONSE_TIMEOUT_SECONDS = 900
+_MODEL_AGENT_RESPONSE_TIMEOUTS = {
+    "gemini-4-argon": ("AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS", 900),
+    "gemini-4-neon": ("AGENT_NEON_RESPONSE_TIMEOUT_SECONDS", 900),
+}
 _GEMINI_THINKING_DEFAULTS = {"gemini-4-argon": "Medium", "gemini-4-neon": "High"}
 
 
@@ -97,23 +100,25 @@ def _provider_for_model(model_name: str) -> str:
     return "gemini"
 
 
+def _read_agent_timeout(timeout_env: str, default_timeout: int) -> int:
+    try:
+        return int(os.getenv(timeout_env, str(default_timeout)))
+    except ValueError:
+        return default_timeout
+
+
 def _agent_stream_read_timeout_seconds(model_name: str | None) -> int:
     """Derive the client's idle timeout from the configured agent pass timeout."""
-    is_argon = (model_name or "").strip().lower().startswith("gemini-4-argon")
-    timeout_env = (
-        "AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS"
-        if is_argon
-        else "AGENT_RESPONSE_TIMEOUT_SECONDS"
+    response_timeout = _read_agent_timeout(
+        "AGENT_RESPONSE_TIMEOUT_SECONDS", _DEFAULT_AGENT_RESPONSE_TIMEOUT_SECONDS
     )
-    default_timeout = (
-        _DEFAULT_ARGON_AGENT_RESPONSE_TIMEOUT_SECONDS
-        if is_argon
-        else _DEFAULT_AGENT_RESPONSE_TIMEOUT_SECONDS
-    )
-    try:
-        response_timeout = int(os.getenv(timeout_env, str(default_timeout)))
-    except (TypeError, ValueError):
-        response_timeout = default_timeout
+    model_id = (model_name or "").strip().lower().removeprefix("models/")
+    for prefix, (timeout_env, default_timeout) in _MODEL_AGENT_RESPONSE_TIMEOUTS.items():
+        if model_id.startswith(prefix):
+            response_timeout = max(
+                response_timeout, _read_agent_timeout(timeout_env, default_timeout)
+            )
+            break
     return max(0, response_timeout) + _AGENT_STREAM_READ_TIMEOUT_CUSHION_SECONDS
 
 

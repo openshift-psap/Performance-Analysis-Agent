@@ -20,6 +20,8 @@ def test_streamlit_sends_only_explicit_gemini_thinking_levels(monkeypatch, think
     response.iter_lines.return_value = ["[DONE]"]
     post = Mock(return_value=response)
     monkeypatch.setattr(streamlit_app.requests, "post", post)
+    monkeypatch.setenv("AGENT_RESPONSE_TIMEOUT_SECONDS", "600")
+    monkeypatch.setenv("AGENT_NEON_RESPONSE_TIMEOUT_SECONDS", "900")
 
     streamlit_app.stream_agent_response(
         "Analyze", "thread", "session", "user", model="gemini-4-neon",
@@ -28,6 +30,7 @@ def test_streamlit_sends_only_explicit_gemini_thinking_levels(monkeypatch, think
 
     payload = post.call_args.kwargs["json"]
     assert payload["model"] == "gemini-4-neon"
+    assert post.call_args.kwargs["timeout"] == 960
     if thinking_level is None:
         assert "thinking_level" not in payload
     else:
@@ -54,17 +57,24 @@ def test_gemini_selector_defaults_to_hydrogen_and_keeps_existing_models():
 def test_stream_read_timeout_tracks_agent_pass_timeout_and_adds_cushion(monkeypatch):
     monkeypatch.delenv("AGENT_RESPONSE_TIMEOUT_SECONDS", raising=False)
     monkeypatch.delenv("AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("AGENT_NEON_RESPONSE_TIMEOUT_SECONDS", raising=False)
     assert streamlit_app._agent_stream_read_timeout_seconds("gemini-4-argon") == 960
+    assert streamlit_app._agent_stream_read_timeout_seconds("models/gemini-4-neon") == 960
+    assert streamlit_app._agent_stream_read_timeout_seconds("gemini-4-hydrogen") == 660
     assert streamlit_app._agent_stream_read_timeout_seconds("gemini-3.8-flash") == 660
     assert streamlit_app._agent_stream_read_timeout_seconds("openai:gpt-6-luna") == 660
 
     monkeypatch.setenv("AGENT_RESPONSE_TIMEOUT_SECONDS", "1200")
     monkeypatch.setenv("AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS", "1800")
+    monkeypatch.setenv("AGENT_NEON_RESPONSE_TIMEOUT_SECONDS", "1500")
     assert streamlit_app._agent_stream_read_timeout_seconds("gemini-3.8-flash") == 1260
     assert streamlit_app._agent_stream_read_timeout_seconds("gemini-4-argon") == 1860
+    assert streamlit_app._agent_stream_read_timeout_seconds("gemini-4-neon") == 1560
 
     monkeypatch.setenv("AGENT_ARGON_RESPONSE_TIMEOUT_SECONDS", "invalid")
-    assert streamlit_app._agent_stream_read_timeout_seconds("gemini-4-argon") == 960
+    monkeypatch.setenv("AGENT_NEON_RESPONSE_TIMEOUT_SECONDS", "invalid")
+    assert streamlit_app._agent_stream_read_timeout_seconds("gemini-4-argon") == 1260
+    assert streamlit_app._agent_stream_read_timeout_seconds("gemini-4-neon") == 1260
 
 
 def test_start_new_conversation_creates_thread_and_keeps_prior_messages():
