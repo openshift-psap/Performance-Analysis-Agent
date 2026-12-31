@@ -54,6 +54,10 @@ class StreamRequest(UserInput):
         description="Whether to stream LLM tokens to the client in real-time.",
         default=True,
     )
+    forge_final_turn: bool = Field(
+        description="Marks the final turn of a Forge analysis thread for checkpoint retention.",
+        default=False,
+    )
     model: str | None = Field(
         description="Optional model override. Supports Gemini, OpenAI, and Claude (via Vertex AI) models. When not provided, the server default is used.",
         default=None,
