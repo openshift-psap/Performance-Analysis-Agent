@@ -30,6 +30,10 @@ from psap_agent.src.core.agent_utils import (
     remove_tool_calls,
 )
 from psap_agent.src.core.evaluator import evaluate_response
+from psap_agent.src.core.forge_checkpoint_retention import (
+    lock_forge_thread,
+    mark_forge_thread_complete,
+)
 from psap_agent.src.core.gemini_stream_retry import GeminiModelUnavailableError
 from psap_agent.src.core.reflection import run_critic
 from psap_agent.src.core.response_timeout import get_agent_response_timeout_seconds
@@ -258,7 +262,13 @@ class AgentManager:
             root_observation = None
             trace_completed = False
             trace_failed = False
+            forge_checkpoint_locked = False
+            forge_has_response = False
+            checkpointer = getattr(persistent_agent, "checkpointer", None)
             try:
+                forge_checkpoint_locked = await lock_forge_thread(
+                    checkpointer, request.thread_id
+                )
                 (
                     kwargs,
                     run_id,
@@ -590,9 +600,9 @@ class AgentManager:
                         )
                         collected_messages = missing_tool_msgs + list(collected_messages)
 
-                _record_langfuse_root_output(
-                    root_observation, _trace_output_from_events(buffered_events)
-                )
+                trace_output = _trace_output_from_events(buffered_events)
+                forge_has_response = "response" in trace_output
+                _record_langfuse_root_output(root_observation, trace_output)
                 trace_completed = True
                 _close_langfuse_observation(observation_context)
                 observation_context = None
@@ -728,6 +738,14 @@ class AgentManager:
                         )
                 if observation_context is not None:
                     _close_langfuse_observation(observation_context)
+                if (
+                    forge_checkpoint_locked
+                    and (trace_completed or trace_failed)
+                    and (request.forge_final_turn or not forge_has_response)
+                ):
+                    await mark_forge_thread_complete(
+                        checkpointer, request.thread_id, request.user_id
+                    )
 
     async def _handle_input(
         self, request: StreamRequest, agent: Pregel

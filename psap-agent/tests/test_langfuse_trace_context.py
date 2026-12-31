@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -128,9 +128,19 @@ def test_root_output_updates_observation_and_trace():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["agent_error", "model_unavailable", None])
+@pytest.mark.parametrize(
+    ("failure", "is_forge", "is_final", "expect_completion"),
+    [
+        ("agent_error", False, False, False),
+        ("model_unavailable", False, False, False),
+        (None, False, False, False),
+        (None, True, False, False),
+        (None, True, True, True),
+        ("agent_error", True, False, True),
+    ],
+)
 async def test_stream_response_records_root_output_on_success_and_failure(
-    monkeypatch, failure
+    monkeypatch, failure, is_forge, is_final, expect_completion
 ):
     observation = MagicMock()
     observation_context = MagicMock()
@@ -141,6 +151,9 @@ async def test_stream_response_records_root_output_on_success_and_failure(
         manager, "_bind_langchain_callbacks_to_current_trace", callback_binding
     )
     monkeypatch.setattr(manager.settings, "ENABLE_REFLECTION", False)
+    monkeypatch.setattr(manager, "lock_forge_thread", AsyncMock(return_value=is_forge))
+    mark_complete = AsyncMock()
+    monkeypatch.setattr(manager, "mark_forge_thread_complete", mark_complete)
 
     class FakeAgent:
         async def astream(self, **_kwargs):
@@ -186,17 +199,22 @@ async def test_stream_response_records_root_output_on_success_and_failure(
 
     monkeypatch.setattr(evaluator, "should_store_memory", lambda _scores: False)
 
-    events = [
-        event
-        async for event in manager.AgentManager().stream_response(
-            manager.StreamRequest(message="query")
-        )
-    ]
+    request = manager.StreamRequest(
+        message="query",
+        thread_id="forge-rhaiis-" + "a" * 32 if is_forge else None,
+        user_id="forge-rhaiis" if is_forge else None,
+        forge_final_turn=is_final,
+    )
+    events = [event async for event in manager.AgentManager().stream_response(request)]
     await asyncio.sleep(0)
 
     request_trace.assert_called_once_with(
-        TRACE_ID, manager.StreamRequest(message="query"), "anonymous", "thread-1"
+        TRACE_ID, request, request.user_id or "anonymous", "thread-1"
     )
+    if expect_completion:
+        mark_complete.assert_awaited_once_with(None, request.thread_id, "forge-rhaiis")
+    else:
+        mark_complete.assert_not_awaited()
     callback_binding.assert_called_once()
     observation_context.__exit__.assert_called_once_with(None, None, None)
     if failure == "agent_error":

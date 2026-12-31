@@ -321,6 +321,14 @@ Expired rows are removed during background merges, so disk usage may not fall im
 
 ## Post-Deployment Tasks
 
+### Forge checkpoint retention
+
+Deploy the updated agent and Forge client first. Forge marks its final analysis request, and the agent records completion on the latest PostgreSQL checkpoint. Restore PostgreSQL headroom before enabling deletion.
+
+Set the image in `10-forge-checkpoint-retention.yaml` to the rebuilt agent image and apply the manifest once per database. The job runs daily at 03:00 UTC in dry-run mode and reports up to 100 candidate threads per run. After reviewing the dry-run logs, add `--apply` to enable deletion. The job expires completed Forge threads after three days and skips threads with an active request.
+
+Older threads with no completion marker need a separate review and cleanup. An expired Forge thread loses its saved analysis context. Langfuse and report storage have separate retention policies.
+
 ### 1. Update Grafana Dashboard URL (if using)
 
 The agent's dashboard link generation tool is currently set to:
